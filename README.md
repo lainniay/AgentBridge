@@ -25,6 +25,16 @@ go build -o ./agentbridge ./cmd/agentbridge
 2. 安装 Codex `$agy` Skill 到 `${CODEX_HOME:-$HOME/.codex}/skills/agy/SKILL.md`；
 3. 若本机 `codex` CLI 可用，自动通过 `codex mcp add` 注册 `agentbridge` MCP。
 
+如果希望**双端都严格限定在单个项目内**（不写全局 `~/.gemini` 与 `$CODEX_HOME`），可使用 `--workspace`：
+
+```sh
+agentbridge install --workspace /path/to/project
+agentbridge doctor --workspace /path/to/project
+agentbridge uninstall --workspace /path/to/project
+```
+
+这会将 Antigravity 插件装到 `<workspace>/.agents/plugins/agentbridge/`、Codex `$agy` Skill 装到 `<workspace>/.agents/skills/agy/SKILL.md`，并将 `[mcp_servers.agentbridge]` 写入 `<workspace>/.codex/config.toml`（Codex 仅在受信任项目中加载项目级 `.codex/config.toml`）。
+
 ## 启动 Daemon 与自检
 
 Daemon 由你自行启动或交由个人进程管理工具（如 `launchd` / `tmux`）托管：

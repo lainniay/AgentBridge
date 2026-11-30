@@ -4,15 +4,15 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/lainniay/AgentBridge/internal/adapter"
 	"github.com/lainniay/AgentBridge/internal/blackboard"
 )
 
-const maxPlanBytes = 16 << 10
+const maxArtifactBytes = 16 << 10
 
 type step struct {
 	Index     *int   `json:"step_index"`
@@ -46,21 +46,25 @@ func (s step) user() bool {
 
 func stepID(index int) string { return "step:" + strconv.Itoa(index) }
 
-type planArtifact struct {
+type turnArtifact struct {
+	kind    string
 	path    string
 	content string
 }
 
 type turn struct {
-	user      blackboard.Entry
-	assistant blackboard.Entry
-	files     map[string]struct{}
-	plans     []planArtifact
-	lastTS    time.Time
-	lastIndex *int
+	user                blackboard.Entry
+	assistant           blackboard.Entry
+	files               map[string]struct{}
+	artifacts           []turnArtifact
+	questions           []adapter.QuestionPrompt
+	hasPlannerAfterUser bool
+	lastTS              time.Time
+	lastIndex           *int
 }
 
 func unwrapUserContent(content string) string {
+	content = adapter.UnescapeInlineEntities(content)
 	trimmed := strings.TrimSpace(content)
 	const openTag = "<USER_REQUEST>"
 	const closeTag = "</USER_REQUEST>"
@@ -90,6 +94,7 @@ func (t *turn) accept(s step) {
 	if t.user.NativeTurnID == "" || s.Type != "PLANNER_RESPONSE" || (s.Source != "" && s.Source != "MODEL") {
 		return
 	}
+	t.hasPlannerAfterUser = true
 	// Only the last planner step can terminate the turn.
 	t.assistant = blackboard.Entry{}
 	if s.Status != "" && s.Status != "DONE" {
@@ -100,7 +105,7 @@ func (t *turn) accept(s step) {
 	}
 	if len(s.ToolCalls) > 0 {
 		for _, call := range s.ToolCalls {
-			t.noteEdits(call.Name, call.Args)
+			t.noteToolCall(call.Name, call.Args)
 		}
 		return
 	}
@@ -113,54 +118,65 @@ func (t *turn) accept(s step) {
 	}
 }
 
-func (t *turn) final() blackboard.Entry {
+func (t *turn) final(workspace string) blackboard.Entry {
 	result := t.assistant
-	planText := t.renderPlans(result.Content)
-	if planText != "" {
+	artifactText := t.renderArtifacts(result.Content)
+	if artifactText != "" {
 		if result.NativeTurnID == "" {
 			result = blackboard.Entry{
 				NativeTurnID: t.user.NativeTurnID,
 				Provider:     "antigravity",
 				Role:         "assistant",
 				TS:           t.lastTS,
-				Content:      planText,
+				Content:      artifactText,
 			}
 		} else {
-			result.Content = strings.TrimSpace(result.Content) + "\n\n" + planText
+			result.Content = strings.TrimSpace(result.Content) + "\n\n" + artifactText
 		}
 	}
-	if result.NativeTurnID != "" {
-		for path := range t.files {
-			result.FilesTouched = append(result.FilesTouched, path)
+	if strings.TrimSpace(result.Content) == "" && len(t.questions) > 0 {
+		if qText := adapter.FormatQuestionBlock(t.questions); qText != "" {
+			result = blackboard.Entry{
+				NativeTurnID: t.user.NativeTurnID,
+				Provider:     "antigravity",
+				Role:         "assistant",
+				TS:           t.lastTS,
+				Content:      qText,
+			}
 		}
-		slices.Sort(result.FilesTouched)
+	}
+	if result.NativeTurnID != "" && len(t.files) > 0 {
+		rawFiles := make([]string, 0, len(t.files))
+		for path := range t.files {
+			rawFiles = append(rawFiles, path)
+		}
+		result.FilesTouched = adapter.NormalizeTouchedFiles(workspace, rawFiles)
 	}
 	return result
 }
 
-func (t *turn) renderPlans(existing string) string {
-	if len(t.plans) == 0 {
+func (t *turn) renderArtifacts(existing string) string {
+	if len(t.artifacts) == 0 {
 		return ""
 	}
 	var sections []string
-	seen := make(map[string]struct{}, len(t.plans))
-	for _, p := range t.plans {
-		if _, dup := seen[p.path]; dup {
+	seen := make(map[string]struct{}, len(t.artifacts))
+	for _, a := range t.artifacts {
+		if _, dup := seen[a.path]; dup {
 			continue
 		}
-		seen[p.path] = struct{}{}
-		body := p.content
-		if data, err := os.ReadFile(p.path); err == nil {
+		seen[a.path] = struct{}{}
+		body := a.content
+		if data, err := os.ReadFile(a.path); err == nil {
 			body = string(data)
 		}
 		body = strings.TrimSpace(body)
 		if body == "" || strings.Contains(existing, body) {
 			continue
 		}
-		if len(body) > maxPlanBytes {
-			body = strings.TrimSpace(string([]rune(body)[:min(len([]rune(body)), maxPlanBytes/2)])) + "\n...(truncated)"
+		if block := adapter.FormatArtifactBlock(a.kind, filepath.Base(a.path), body, maxArtifactBytes); block != "" {
+			sections = append(sections, block)
 		}
-		sections = append(sections, "[Plan: "+filepath.Base(p.path)+"]\n"+body)
 	}
 	return strings.Join(sections, "\n\n")
 }
@@ -180,14 +196,30 @@ func decodeArgString(raw json.RawMessage) string {
 	return s
 }
 
+func unwrapToolArgs(raw json.RawMessage) (map[string]json.RawMessage, bool) {
+	if len(raw) > 0 && raw[0] == '"' {
+		var encoded string
+		if json.Unmarshal(raw, &encoded) != nil {
+			return nil, false
+		}
+		raw = []byte(encoded)
+	}
+	var args map[string]json.RawMessage
+	if json.Unmarshal(raw, &args) != nil {
+		return nil, false
+	}
+	return args, true
+}
+
 func isPlanFileName(path string) bool {
 	base := strings.ToLower(filepath.Base(path))
 	return strings.HasSuffix(base, ".md") && strings.Contains(base, "plan")
 }
 
-func isPlanArtifact(path string, metaRaw json.RawMessage) bool {
+func classifyArtifact(path string, metaRaw json.RawMessage) (string, bool) {
 	hasMeta := false
 	requestFeedback := false
+	userFacing := false
 	if len(metaRaw) > 0 && strings.TrimSpace(string(metaRaw)) != "null" {
 		raw := metaRaw
 		if raw[0] == '"' {
@@ -198,54 +230,56 @@ func isPlanArtifact(path string, metaRaw json.RawMessage) bool {
 		}
 		var meta struct {
 			RequestFeedback bool `json:"RequestFeedback"`
+			UserFacing      bool `json:"UserFacing"`
 		}
 		if json.Unmarshal(raw, &meta) == nil {
 			hasMeta = true
 			requestFeedback = meta.RequestFeedback
+			userFacing = meta.UserFacing
 		}
 	}
 	if requestFeedback {
-		return true
+		return "plan", true
 	}
-	if !isPlanFileName(path) {
-		return false
+	if isPlanFileName(path) && (hasMeta || adapter.IsInternalAgentPath(path)) {
+		return "plan", true
 	}
-	if hasMeta {
-		return true
+	if userFacing {
+		return "artifact", true
 	}
-	clean := filepath.ToSlash(filepath.Clean(path))
-	return strings.Contains(clean, "/.gemini/antigravity") && strings.Contains(clean, "/brain/")
+	return "", false
 }
 
-func (t *turn) recordPlan(path, content string) {
-	for i := range t.plans {
-		if t.plans[i].path == path {
+func (t *turn) recordArtifact(kind, path, content string) {
+	for i := range t.artifacts {
+		if t.artifacts[i].path == path {
+			if kind == "plan" {
+				t.artifacts[i].kind = "plan"
+			}
 			if content != "" {
-				t.plans[i].content = content
+				t.artifacts[i].content = content
 			}
 			return
 		}
 	}
-	t.plans = append(t.plans, planArtifact{path: path, content: content})
+	t.artifacts = append(t.artifacts, turnArtifact{kind: kind, path: path, content: content})
 }
 
-func (t *turn) noteEdits(name string, raw json.RawMessage) {
+func (t *turn) noteToolCall(name string, raw json.RawMessage) {
+	if strings.EqualFold(name, "ask_question") {
+		t.noteAskQuestion(raw)
+		return
+	}
 	switch strings.ToLower(name) {
 	case "write_file", "edit_file", "replace_content", "replace_file_content", "multi_replace_file_content", "create_file", "delete_file", "move_file", "rename_file", "apply_patch":
 	default:
 		return
 	}
-	if len(raw) > 0 && raw[0] == '"' {
-		var encoded string
-		if json.Unmarshal(raw, &encoded) != nil {
-			return
-		}
-		raw = []byte(encoded)
-	}
-	var args map[string]json.RawMessage
-	if json.Unmarshal(raw, &args) != nil {
+	args, ok := unwrapToolArgs(raw)
+	if !ok {
 		return
 	}
+	var paths []string
 	var primaryPath, content string
 	var artifactMeta json.RawMessage
 	for key, value := range args {
@@ -253,10 +287,7 @@ func (t *turn) noteEdits(name string, raw json.RawMessage) {
 		case "path", "filepath", "targetfile", "targetfilepath", "sourcepath", "destinationpath", "oldpath", "newpath":
 			if path := strings.TrimSpace(decodeArgString(value)); path != "" {
 				clean := filepath.Clean(path)
-				if t.files == nil {
-					t.files = make(map[string]struct{})
-				}
-				t.files[clean] = struct{}{}
+				paths = append(paths, clean)
 				if primaryPath == "" {
 					primaryPath = clean
 				}
@@ -267,7 +298,83 @@ func (t *turn) noteEdits(name string, raw json.RawMessage) {
 			artifactMeta = value
 		}
 	}
-	if primaryPath != "" && isPlanArtifact(primaryPath, artifactMeta) {
-		t.recordPlan(primaryPath, content)
+	if primaryPath != "" {
+		if kind, isArt := classifyArtifact(primaryPath, artifactMeta); isArt {
+			t.recordArtifact(kind, primaryPath, content)
+			// Skip recording user-facing artifacts as modified project files.
+			filtered := paths[:0]
+			for _, p := range paths {
+				if p != primaryPath {
+					filtered = append(filtered, p)
+				}
+			}
+			paths = filtered
+		}
+	}
+	for _, p := range paths {
+		if t.files == nil {
+			t.files = make(map[string]struct{})
+		}
+		t.files[p] = struct{}{}
+	}
+}
+
+func (t *turn) noteAskQuestion(raw json.RawMessage) {
+	args, ok := unwrapToolArgs(raw)
+	if !ok {
+		return
+	}
+	var questionsRaw json.RawMessage
+	for key, value := range args {
+		if strings.EqualFold(key, "questions") {
+			questionsRaw = value
+			break
+		}
+	}
+	if len(questionsRaw) == 0 {
+		return
+	}
+	if questionsRaw[0] == '"' {
+		var inner string
+		if json.Unmarshal(questionsRaw, &inner) == nil {
+			questionsRaw = []byte(inner)
+		}
+	}
+	var items []struct {
+		Question string            `json:"question"`
+		Options  []json.RawMessage `json:"options"`
+	}
+	if json.Unmarshal(questionsRaw, &items) != nil || len(items) == 0 {
+		return
+	}
+	prompts := make([]adapter.QuestionPrompt, 0, len(items))
+	for _, item := range items {
+		qText := strings.TrimSpace(item.Question)
+		if qText == "" {
+			continue
+		}
+		var opts []string
+		for _, optRaw := range item.Options {
+			var str string
+			if json.Unmarshal(optRaw, &str) == nil && strings.TrimSpace(str) != "" {
+				opts = append(opts, str)
+				continue
+			}
+			var obj struct {
+				Label string `json:"label"`
+				Text  string `json:"text"`
+			}
+			if json.Unmarshal(optRaw, &obj) == nil {
+				if lbl := strings.TrimSpace(obj.Label); lbl != "" {
+					opts = append(opts, lbl)
+				} else if txt := strings.TrimSpace(obj.Text); txt != "" {
+					opts = append(opts, txt)
+				}
+			}
+		}
+		prompts = append(prompts, adapter.QuestionPrompt{Question: qText, Options: opts})
+	}
+	if len(prompts) > 0 {
+		t.questions = prompts
 	}
 }

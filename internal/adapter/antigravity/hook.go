@@ -71,22 +71,30 @@ func (a *Adapter) hookPath(input HookInput) (string, error) {
 
 // HookUser returns the current human input using the same identity as backfill.
 func (a *Adapter) HookUser(input HookInput) (blackboard.Entry, error) {
-	if strings.TrimSpace(input.LastUserInput) == "" {
+	cleaned := unwrapUserContent(input.LastUserInput)
+	if strings.TrimSpace(cleaned) == "" || adapter.IsBridgeControlPrompt(cleaned) {
 		return blackboard.Entry{}, nil
 	}
 	path, err := a.hookPath(input)
 	if err != nil {
 		return blackboard.Entry{}, err
 	}
-	current, err := readCurrent(path, true)
+	current, err := readCurrent(path)
 	if err != nil && !os.IsNotExist(err) {
 		return blackboard.Entry{}, err
 	}
-	if index, ok := queuedUserIndex(input, current.lastIndex); ok {
-		return newTurn(step{Index: &index, Content: input.LastUserInput}, 0).user, nil
+	// If the latest transcript turn already belongs to this user prompt and has
+	// no planner response yet, use its native step_index directly instead of
+	// guessing from InitialNumSteps (SYSTEM_MESSAGE/GENERIC steps can shift counts).
+	if current.user.NativeTurnID != "" && !current.hasPlannerAfterUser && matchesInput(current.user.Content, cleaned) {
+		current.user.Content = cleaned
+		return current.user, nil
 	}
-	if current.user.NativeTurnID != "" && matchesInput(current.user.Content, input.LastUserInput) {
-		current.user.Content = unwrapUserContent(input.LastUserInput)
+	if index, ok := queuedUserIndex(input, current.lastIndex); ok {
+		return newTurn(step{Index: &index, Content: cleaned}, 0).user, nil
+	}
+	if current.user.NativeTurnID != "" && matchesInput(current.user.Content, cleaned) {
+		current.user.Content = cleaned
 		return current.user, nil
 	}
 	return blackboard.Entry{}, nil
@@ -124,7 +132,7 @@ func (a *Adapter) HookEntries(input HookInput) ([]blackboard.Entry, error) {
 	if err != nil {
 		return nil, err
 	}
-	current, err := readCurrent(path, false)
+	current, err := readCurrent(path)
 	if err != nil || current.user.NativeTurnID == "" {
 		return nil, err
 	}
@@ -133,11 +141,18 @@ func (a *Adapter) HookEntries(input HookInput) ([]blackboard.Entry, error) {
 		// previous turn merely because it is still at the end of the file.
 		return nil, nil
 	}
+	if adapter.IsBridgeControlPrompt(current.user.Content) {
+		return nil, nil
+	}
+	workspace := input.CWD
+	if len(input.WorkspacePaths) > 0 {
+		workspace = input.WorkspacePaths[0]
+	}
 	var entries []blackboard.Entry
 	if strings.TrimSpace(current.user.Content) != "" {
 		entries = append(entries, current.user)
 	}
-	return appendFinal(entries, current.final()), nil
+	return appendFinal(entries, current.final(workspace)), nil
 }
 
 func matchesInput(transcript, hook string) bool {
@@ -146,7 +161,7 @@ func matchesInput(transcript, hook string) bool {
 
 // readCurrent walks the file backwards and stops at the last native user step.
 // Hooks can run after every tool call, so avoid rescanning previous turns.
-func readCurrent(path string, userOnly bool) (turn, error) {
+func readCurrent(path string) (turn, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return turn{}, err
@@ -164,6 +179,14 @@ func readCurrent(path string, userOnly bool) (turn, error) {
 	var prefix []byte
 	var lastIndex *int
 	visit := func(line []byte, offset int64) (turn, bool) {
+		if lastIndex == nil {
+			var meta struct {
+				Index *int `json:"step_index"`
+			}
+			if json.Unmarshal(line, &meta) == nil && meta.Index != nil {
+				lastIndex = meta.Index
+			}
+		}
 		s, ok := decodeStep(line)
 		if !ok {
 			return turn{}, false
@@ -180,9 +203,7 @@ func readCurrent(path string, userOnly bool) (turn, error) {
 			}
 			return result, true
 		}
-		if !userOnly {
-			reversed = append(reversed, s)
-		}
+		reversed = append(reversed, s)
 		return turn{}, false
 	}
 

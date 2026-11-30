@@ -322,13 +322,17 @@ func TestCapturePlanArtifactAndTerminalStepStop(t *testing.T) {
 	if len(entries) != 4 {
 		t.Fatalf("got %d entries, want 4: %+v", len(entries), entries)
 	}
-	if !strings.Contains(entries[1].Content, "方案已写入，请审阅。") || !strings.Contains(entries[1].Content, "[Plan: implementation_plan.md]\n# Implementation Plan") {
+	if !strings.Contains(entries[1].Content, "方案已写入，请审阅。") || !strings.Contains(entries[1].Content, "<plan title=\"implementation_plan.md\">\n# Implementation Plan") {
 		t.Fatalf("turn 1 assistant missing merged disk plan: %q", entries[1].Content)
 	}
 	if strings.Contains(entries[1].Content, "old draft") {
 		t.Fatalf("turn 1 should prefer latest on-disk plan over initial draft: %q", entries[1].Content)
 	}
-	if entries[3].Role != "assistant" || entries[3].Content != "[Plan: draft_plan.md]\n# Draft Plan\n- Step A" {
+	if len(entries[1].FilesTouched) != 0 {
+		t.Fatalf("turn 1 plan artifact should not appear in files_touched: %v", entries[1].FilesTouched)
+	}
+	wantDraft := "<plan title=\"draft_plan.md\">\n# Draft Plan\n- Step A\n</plan>"
+	if entries[3].Role != "assistant" || entries[3].Content != wantDraft {
 		t.Fatalf("turn 2 assistant should emit fallback inline plan: %+v", entries[3])
 	}
 
@@ -343,11 +347,106 @@ func TestCapturePlanArtifactAndTerminalStepStop(t *testing.T) {
 		t.Fatal("TERMINAL_STEP_TYPE should be collectible")
 	}
 	got, err := a.HookEntries(input)
-	if err != nil || len(got) != 2 || got[1].Content != "[Plan: draft_plan.md]\n# Draft Plan\n- Step A" {
+	if err != nil || len(got) != 2 || got[1].Content != wantDraft {
 		t.Fatalf("TERMINAL_STEP_TYPE hook entries: %+v, err=%v", got, err)
 	}
 	input.TerminationReason = "USER_CANCELED"
 	if input.IsCollectibleStop() {
 		t.Fatal("USER_CANCELED must not be collectible")
+	}
+}
+
+func TestSystemMessageBetweenUserAndHookDoesNotDuplicateUser(t *testing.T) {
+	root := t.TempDir()
+	raw := strings.Join([]string{
+		`{"step_index":564,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"上一轮回答"}`,
+		`{"step_index":565,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n修复 bug\n</USER_REQUEST>"}`,
+		`{"step_index":566,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"internal notice"}`,
+	}, "\n") + "\n"
+	path := writeFixture(t, root, "sys-msg", []byte(raw))
+	a := New(root)
+
+	initialSteps := 567
+	user, err := a.HookUser(HookInput{
+		ConversationID:  "sys-msg",
+		TranscriptPath:  path,
+		LastUserInput:   "修复 bug",
+		InitialNumSteps: &initialSteps,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if user.NativeTurnID != "step:565" || user.Content != "修复 bug" {
+		t.Fatalf("HookUser guessed wrong step_index %+v, want step:565", user)
+	}
+}
+
+func TestUserFacingArtifactAskQuestionSymlinkFilesAndControlSkip(t *testing.T) {
+	base := t.TempDir()
+	realWS := filepath.Join(base, "real", "proj")
+	linkParent := filepath.Join(base, "link")
+	linkWS := filepath.Join(linkParent, "proj")
+	if err := os.MkdirAll(filepath.Join(realWS, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(linkParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realWS, linkWS); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	codeFile := filepath.Join(realWS, "pkg", "handler.go")
+	if err := os.WriteFile(codeFile, []byte("package pkg\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	root := filepath.Join(base, ".gemini", "antigravity", "brain")
+	walkthrough := filepath.Join(root, "rich-conv", "walkthrough.md")
+	if err := os.MkdirAll(filepath.Dir(walkthrough), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(walkthrough, []byte("# Walkthrough\n- Fixed lock"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	raw := strings.Join([]string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"/codex"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"已绑定到 Codex。"}`,
+		`{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"修改并写总结"}`,
+		`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"` + codeFile + `"}}]}`,
+		`{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"write_file","args":{"Path":"` + walkthrough + `","Content":"old","ArtifactMetadata":{"UserFacing":true,"RequestFeedback":false}}}]}`,
+		`{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"已完成改动。"}`,
+		`{"step_index":6,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"需要确认方案"}`,
+		`{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"ask_question","args":{"questions":[{"question":"选择隔离模式","options":["Workspace 隔离","全局默认"]}]}}]}`,
+	}, "\n") + "\n"
+	path := writeFixture(t, root, "rich-conv", []byte(raw))
+	a := New(root)
+
+	entries, err := a.readTranscript(path, linkWS, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Control turn (/codex) should be skipped, leaving 4 entries across 2 turns.
+	if len(entries) != 4 {
+		t.Fatalf("got %d entries, want 4: %+v", len(entries), entries)
+	}
+	if entries[0].Content != "修改并写总结" {
+		t.Fatalf("unexpected first kept entry: %+v", entries[0])
+	}
+	if !strings.Contains(entries[1].Content, "<artifact title=\"walkthrough.md\">\n# Walkthrough\n- Fixed lock\n</artifact>") {
+		t.Fatalf("missing user-facing walkthrough artifact: %q", entries[1].Content)
+	}
+	if want := []string{"pkg/handler.go"}; !reflect.DeepEqual(entries[1].FilesTouched, want) {
+		t.Fatalf("files_touched = %v, want %v", entries[1].FilesTouched, want)
+	}
+	wantQ := "[Question]\n1. 选择隔离模式\n   - Workspace 隔离\n   - 全局默认"
+	if entries[3].Content != wantQ {
+		t.Fatalf("ask_question content = %q, want %q", entries[3].Content, wantQ)
+	}
+
+	// HookUser must also skip standalone /codex control prompts.
+	ctrlUser, err := a.HookUser(HookInput{ConversationID: "rich-conv", TranscriptPath: path, LastUserInput: "/codex latest"})
+	if err != nil || ctrlUser.NativeTurnID != "" {
+		t.Fatalf("control prompt should be skipped by HookUser: %+v, %v", ctrlUser, err)
 	}
 }

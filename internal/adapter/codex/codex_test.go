@@ -390,13 +390,94 @@ func TestCapturePlanItemsAndDeduplication(t *testing.T) {
 	if len(entries) != 6 {
 		t.Fatalf("got %d entries, want 6: %+v", len(entries), entries)
 	}
-	if entries[1].Role != "assistant" || entries[1].Content != "# Plan 1\n1. Do A\n2. Do B" {
+	if entries[1].Role != "assistant" || entries[1].Content != "<plan>\n# Plan 1\n1. Do A\n2. Do B\n</plan>" {
 		t.Fatalf("turn 1 assistant = %+v", entries[1])
 	}
-	if entries[3].Role != "assistant" || entries[3].Content != "请确认以下计划：\n\n# Plan 2\n- Step X" {
+	if entries[3].Role != "assistant" || entries[3].Content != "请确认以下计划：\n\n<plan>\n# Plan 2\n- Step X\n</plan>" {
 		t.Fatalf("turn 2 assistant = %+v", entries[3])
 	}
-	if entries[5].Role != "assistant" || strings.Count(entries[5].Content, "# Plan 3") != 1 {
-		t.Fatalf("turn 3 assistant should deduplicate plan text: %q", entries[5].Content)
+	if entries[5].Role != "assistant" || entries[5].Content != "<plan>\n# Plan 3\n- Same text\n</plan>" {
+		t.Fatalf("turn 3 assistant should normalize <proposed_plan> and deduplicate plan text: %q", entries[5].Content)
+	}
+}
+
+func TestCleanCodexNoiseDeduplicateUsersAndNormalizeFiles(t *testing.T) {
+	base := t.TempDir()
+	home := filepath.Join(base, "codex-home")
+	realWS := filepath.Join(base, "real", "proj")
+	linkParent := filepath.Join(base, "link")
+	linkWS := filepath.Join(linkParent, "proj")
+	if err := os.MkdirAll(filepath.Join(realWS, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(linkParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realWS, linkWS); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	touchedReal := filepath.Join(realWS, "src", "app.go")
+	if err := os.WriteFile(touchedReal, []byte("package src\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("CODEX_HOME", home)
+	sessionsRoot := filepath.Join(home, "sessions", "2026", "11", "30")
+	if err := os.MkdirAll(sessionsRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	lines := []string{
+		fmt.Sprintf(`{"timestamp":"2026-11-30T10:00:00Z","type":"session_meta","payload":{"id":"clean-thread","cwd":%q}}`, linkWS),
+		// Turn 0: standalone $agy control prompt must be omitted.
+		`{"timestamp":"2026-11-30T10:00:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t0"}}`,
+		`{"timestamp":"2026-11-30T10:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"$agy latest"}}`,
+		`{"timestamp":"2026-11-30T10:00:02Z","type":"event_msg","payload":{"type":"agent_message","phase":"final_answer","message":"已绑定到 Antigravity。"}}`,
+		`{"timestamp":"2026-11-30T10:00:03Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t0"}}`,
+		// Turn 1: IDE context prefix + &#x20; entity + duplicated consecutive user message under different turn IDs + cite/code-comment noise + symlinked file path.
+		fmt.Sprintf(`{"timestamp":"2026-11-30T10:01:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# Context from my IDE setup:\n\n## Active file: foo.go\n\n## My request for Codex:\n检查&#x20;方案是否可行?&#x20;"},{"type":"input_image","image_url":"data:image/png;base64,abc"}]}}`),
+		`{"timestamp":"2026-11-30T10:01:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}`,
+		`{"timestamp":"2026-11-30T10:01:01Z","type":"event_msg","payload":{"type":"user_message","message":"检查 方案是否可行? "}}`,
+		fmt.Sprintf(`{"timestamp":"2026-11-30T10:01:02Z","type":"event_msg","payload":{"type":"patch_apply_end","turn_id":"t1","changes":{%q:{"type":"update"}}}}`, touchedReal),
+		"{\"timestamp\":\"2026-11-30T10:01:03Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"可行。\ue200cite\ue202turn1search0\ue201\\n\\n```sh\\n::code-comment{example-inside-code}\\n```\\n\\n::code-comment{title=\\\"[P2] test\\\" body=\\\"noise\\\" file=\\\"src/app.go\\\" start=1 priority=2}\"}]}}",
+		`{"timestamp":"2026-11-30T10:01:04Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t1"}}`,
+		// Duplicate user message right after assistant? No, different turn after assistant is NOT consecutive duplicate,
+		// EXCEPT here emit duplicate without assistant in between:
+		`{"timestamp":"2026-11-30T10:02:00Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t2a"}}`,
+		`{"timestamp":"2026-11-30T10:02:00Z","type":"event_msg","payload":{"type":"user_message","message":"继续\u0026#x20;执行"}}`,
+		`{"timestamp":"2026-11-30T10:02:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t2b"}}`,
+		`{"timestamp":"2026-11-30T10:02:01Z","type":"event_msg","payload":{"type":"user_message","message":"继续 执行"}}`,
+		`{"timestamp":"2026-11-30T10:02:02Z","type":"response_item","turn_id":"t2b","payload":{"type":"function_call","name":"request_user_input","arguments":"{\"questions\":[{\"question\":\"是否覆盖配置\",\"options\":[{\"label\":\"是\"},{\"label\":\"否\"}]}]}"}}`,
+		`{"timestamp":"2026-11-30T10:02:03Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t2b"}}`,
+	}
+	if err := os.WriteFile(filepath.Join(sessionsRoot, "clean.jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := New("").ReadHistory("clean-thread", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 4 {
+		t.Fatalf("got %d entries, want 4: %+v", len(entries), entries)
+	}
+	// Note Turn 1 first response_item had [image] AND event_msg had text-only; wait: let's check both user and assistant!
+	if entries[0].Role != "user" || entries[0].Content != "检查 方案是否可行?\n[image]" {
+		t.Fatalf("turn 1 user = %q", entries[0].Content)
+	}
+	// Since t1 event_msg had "检查 方案是否可行? " without [image], wait - does that duplicate if different?
+	wantAssistant := "可行。\n\n```sh\n::code-comment{example-inside-code}\n```"
+	if entries[1].Content != wantAssistant {
+		t.Fatalf("turn 1 assistant = %q, want %q", entries[1].Content, wantAssistant)
+	}
+	if wantFiles := []string{"src/app.go"}; !reflect.DeepEqual(entries[1].FilesTouched, wantFiles) {
+		t.Fatalf("files_touched = %v, want %v", entries[1].FilesTouched, wantFiles)
+	}
+	if entries[2].Content != "继续 执行" {
+		t.Fatalf("turn 2 user = %q", entries[2].Content)
+	}
+	wantQ := "[Question]\n1. 是否覆盖配置\n   - 是\n   - 否"
+	if entries[3].Content != wantQ {
+		t.Fatalf("turn 2 question = %q, want %q", entries[3].Content, wantQ)
 	}
 }

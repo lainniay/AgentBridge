@@ -209,12 +209,21 @@ func (a *Adapter) ReadHistory(sessionID string, limit int) ([]blackboard.Entry, 
 	if err != nil {
 		return nil, err
 	}
-	return a.ReadTranscript(path, limit)
+	workspace := ""
+	if roots := a.summaries()[sessionID].workspaces(); len(roots) > 0 {
+		workspace = roots[0]
+	}
+	return a.readTranscript(path, workspace, limit)
 }
 
 // ReadTranscript supports native Hook paths outside the default brain layout.
-func (*Adapter) ReadTranscript(path string, limit int) ([]blackboard.Entry, error) {
+func (a *Adapter) ReadTranscript(path string, limit int) ([]blackboard.Entry, error) {
+	return a.readTranscript(path, "", limit)
+}
+
+func (*Adapter) readTranscript(path, workspace string, limit int) ([]blackboard.Entry, error) {
 	var current turn
+	skipControlTurn := false
 	entries := make([]blackboard.Entry, 0)
 	err := adapter.ReadJSONL(path, func(line []byte, offset int64) error {
 		step, ok := decodeStep(line)
@@ -222,12 +231,15 @@ func (*Adapter) ReadTranscript(path string, limit int) ([]blackboard.Entry, erro
 			return nil
 		}
 		if step.user() {
-			entries = appendFinal(entries, current.final())
+			if !skipControlTurn {
+				entries = appendFinal(entries, current.final(workspace))
+			}
 			current = newTurn(step, offset)
-			if strings.TrimSpace(current.user.Content) != "" {
+			skipControlTurn = adapter.IsBridgeControlPrompt(current.user.Content)
+			if !skipControlTurn && strings.TrimSpace(current.user.Content) != "" {
 				entries = append(entries, current.user)
 			}
-		} else {
+		} else if !skipControlTurn {
 			current.accept(step)
 		}
 		return nil
@@ -235,7 +247,10 @@ func (*Adapter) ReadTranscript(path string, limit int) ([]blackboard.Entry, erro
 	if err != nil {
 		return nil, err
 	}
-	return adapter.LastTurns(appendFinal(entries, current.final()), limit), nil
+	if !skipControlTurn {
+		entries = appendFinal(entries, current.final(workspace))
+	}
+	return adapter.LastTurns(entries, limit), nil
 }
 
 func appendFinal(entries []blackboard.Entry, final blackboard.Entry) []blackboard.Entry {
@@ -260,6 +275,10 @@ func (a *Adapter) Watch(ctx context.Context, sessionID string, onEntry func(blac
 		if !ok || !step.user() || strings.TrimSpace(step.Content) == "" {
 			return nil
 		}
-		return onEntry(newTurn(step, offset).user)
+		entry := newTurn(step, offset).user
+		if adapter.IsBridgeControlPrompt(entry.Content) {
+			return nil
+		}
+		return onEntry(entry)
 	})
 }

@@ -218,7 +218,7 @@ func readSessionMeta(path string, expected fs.FileInfo) (sessionMetadata, bool) 
 func readTitle(path string, input io.Reader) (string, bool) {
 	budget := &io.LimitedReader{R: input, N: titleSearchLimit}
 	reader := bufio.NewReader(budget)
-	p := newParser(path)
+	p := newParser(path, "")
 	var offset int64
 	for {
 		line, err := reader.ReadBytes('\n')
@@ -325,7 +325,7 @@ func (a *Adapter) ReadHistory(sessionID string, limit int) ([]blackboard.Entry, 
 	}
 	var parsed []parsedEntry
 	for _, file := range files {
-		parser := newParser(file.path)
+		parser := newParser(file.path, file.session.Workspace)
 		err = adapter.ReadJSONL(file.path, func(line []byte, offset int64) error {
 			parsed = append(parsed, parser.line(line, offset, true)...)
 			return nil
@@ -380,7 +380,7 @@ func (a *Adapter) WatchSince(ctx context.Context, sessionID string, since time.T
 				tails[path] = s
 			}
 			err := s.cursor.Poll(ctx, func() {
-				s.parser = newParser(path)
+				s.parser = newParser(path, file.session.Workspace)
 				s.headerLines = 0
 				s.validSession = false
 			}, func(line []byte, offset int64, existing bool) error {
@@ -391,6 +391,9 @@ func (a *Adapter) WatchSince(ctx context.Context, sessionID string, since time.T
 						s.headerLines++
 						if metadata, _, ok := parseSessionMeta(line); ok {
 							s.validSession = metadata.ID == sessionID
+							if metadata.Workspace != "" {
+								s.parser.workspace = metadata.Workspace
+							}
 							s.headerLines = headerLineLimit
 						}
 					}
