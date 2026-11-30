@@ -102,6 +102,15 @@ func TestLinkLatestSkipsBoundSessionsAndBackfills(t *testing.T) {
 	if err := control("prune", []string{"--workspace", workspace}, &out, &out); err != nil {
 		t.Fatalf("prune failed: %v", err)
 	}
+
+	// CLI peek reads latest session without creating any room binding.
+	out.Reset()
+	if err := control("peek", []string{"--workspace", workspace, "--provider", "codex", "--session", "latest", "--turns", "1"}, &out, &out); err != nil {
+		t.Fatalf("peek failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "Codex question") {
+		t.Fatalf("unexpected peek output: %s", out.String())
+	}
 }
 
 func TestHookFailOpenAndFastPaths(t *testing.T) {

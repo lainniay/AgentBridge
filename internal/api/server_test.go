@@ -307,4 +307,19 @@ func TestPreToolUseOverwriteDirectAndCallMCPTool(t *testing.T) {
 	if len(other) != 0 {
 		t.Fatalf("unrelated MCP tool should return empty object, got: %+v", other)
 	}
+
+	// 4. Unbound session calling bridge_peek still receives _conversation_id and _workspace overwrite.
+	const unboundConv = "7a5c63de-e606-4982-8042-8c4a87f9e867"
+	body := fmt.Sprintf(`{"conversationId":%q,"workspacePaths":[%q],"hookEventName":"PreToolUse","toolCall":{"name":"mcp__agentbridge__bridge_peek","args":{"session_id":"latest"}}}`, unboundConv, workspace)
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4319/api/hooks/antigravity?event=pre-tool-use", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	var unboundOut map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &unboundOut); err != nil {
+		t.Fatal(err)
+	}
+	if ow := unboundOut["overwrite"].(map[string]any); ow["_conversation_id"] != unboundConv || ow["_workspace"] != workspace {
+		t.Fatalf("unbound bridge_peek overwrite: %+v", ow)
+	}
 }

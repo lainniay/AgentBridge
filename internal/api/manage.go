@@ -72,13 +72,10 @@ func (d discovery) selectSession(ref sessionRef, backfill int) (adapter.Session,
 	}
 	for _, session := range found {
 		if session.ID == ref.SessionID {
-			if backfill > 0 && session.Pending {
-				return adapter.Session{}, &controlError{http.StatusConflict, "Conversation transcript is not available for backfill yet"}
-			}
 			return session, nil
 		}
 	}
-	if backfill == 0 && ref.Provider == d.server.agy.Provider() && d.server.agy.CanBindPending(ref.SessionID, d.workspace) {
+	if ref.Provider == d.server.agy.Provider() && d.server.agy.CanBindPending(ref.SessionID, d.workspace) {
 		return adapter.Session{ID: ref.SessionID, Provider: ref.Provider, Pending: true}, nil
 	}
 	return adapter.Session{}, &controlError{http.StatusNotFound, "Session is unavailable in this workspace"}
@@ -125,19 +122,27 @@ func (s *Server) bindSessions(ctx context.Context, workspace string, req bindReq
 // reconciliation stay ordered with other control-plane requests.
 func (s *Server) commitBinding(ctx context.Context, d discovery, since time.Time, roomID string, refs []sessionRef, backfill int) (hub.Room, error) {
 	bindings := make([]hub.Binding, 0, len(refs))
+	nonPendingCount := 0
 	for _, ref := range refs {
-		if _, err := d.selectSession(ref, backfill); err != nil {
+		sess, err := d.selectSession(ref, backfill)
+		if err != nil {
 			return hub.Room{}, err
 		}
 		binding := hub.Binding{Provider: ref.Provider, SessionID: ref.SessionID, CaptureSince: since}
-		if backfill > 0 {
-			history, err := s.adapters[ref.Provider].ReadHistory(ref.SessionID, backfill)
-			if err != nil {
-				return hub.Room{}, &controlError{http.StatusBadGateway, "Could not read " + ref.Provider + " history"}
+		if !sess.Pending {
+			nonPendingCount++
+			if backfill > 0 {
+				history, err := s.adapters[ref.Provider].ReadHistory(ref.SessionID, backfill)
+				if err != nil {
+					return hub.Room{}, &controlError{http.StatusBadGateway, "Could not read " + ref.Provider + " history"}
+				}
+				binding.Backfill = history
 			}
-			binding.Backfill = history
 		}
 		bindings = append(bindings, binding)
+	}
+	if backfill > 0 && nonPendingCount == 0 {
+		return hub.Room{}, &controlError{http.StatusConflict, "Conversation transcript is not available for backfill yet"}
 	}
 	if err := ctx.Err(); err != nil {
 		return hub.Room{}, err
@@ -343,6 +348,147 @@ func (s *Server) listPeers(d discovery, providers []string) ([]peerSession, erro
 	}
 	slices.SortStableFunc(result, func(a, b peerSession) int { return b.UpdatedAt.Compare(a.UpdatedAt) })
 	return result, nil
+}
+
+type peekEntry struct {
+	TS           time.Time `json:"ts"`
+	Provider     string    `json:"provider"`
+	Role         string    `json:"role"`
+	Content      string    `json:"content"`
+	FilesTouched []string  `json:"files_touched,omitempty"`
+}
+
+func (s *Server) Peek(ctx context.Context, req mcp.PeekRequest) (any, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	workspace, err := s.requestWorkspace(firstNonempty(req.Workspace, req.HostWorkspace, req.QueryWorkspace))
+	if err != nil {
+		return nil, &controlError{http.StatusBadRequest, "Invalid workspace"}
+	}
+	d := discovery{s, workspace, make(map[string][]adapter.Session)}
+
+	callerProv := req.QueryProvider
+	switch {
+	case req.ConversationID != "":
+		callerProv = "antigravity"
+	case req.ThreadID != "":
+		callerProv = "codex"
+	}
+	callerID := firstNonempty(req.ConversationID, req.ThreadID, req.SessionIDHint, req.QuerySession)
+
+	var providers []string
+	if req.Provider != "" {
+		if s.adapters[req.Provider] == nil {
+			return nil, errors.New("Unknown provider")
+		}
+		providers = []string{req.Provider}
+	} else if callerProv != "" {
+		providers, err = s.peerProviders(callerProv, "")
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		for p := range s.adapters {
+			providers = append(providers, p)
+		}
+		slices.Sort(providers)
+	}
+
+	candidates := make([]adapter.Session, 0)
+	for _, p := range providers {
+		found, err := d.list(p)
+		if err != nil {
+			return nil, err
+		}
+		for _, sess := range found {
+			if callerID != "" && sess.ID == callerID && (callerProv == "" || sess.Provider == callerProv) {
+				continue
+			}
+			candidates = append(candidates, sess)
+		}
+	}
+	slices.SortStableFunc(candidates, func(a, b adapter.Session) int {
+		if c := b.UpdatedAt.Compare(a.UpdatedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+
+	if req.SessionID == "" || req.SessionID == "list" {
+		listed := make([]peerSession, 0, len(candidates))
+		for _, sess := range candidates {
+			ref := sessionRef{sess.Provider, sess.ID}
+			_, _, bound := s.binding(ref)
+			listed = append(listed, peerSession{ref, sess.Title, sess.UpdatedAt, bound, sess.Pending})
+		}
+		return map[string]any{"workspace": workspace, "sessions": listed}, nil
+	}
+
+	var target *adapter.Session
+	if req.SessionID == "latest" {
+		for i := range candidates {
+			if !candidates[i].Pending && candidates[i].Workspace != "" {
+				target = &candidates[i]
+				break
+			}
+		}
+		if target == nil {
+			for i := range candidates {
+				if !candidates[i].Pending {
+					target = &candidates[i]
+					break
+				}
+			}
+		}
+		if target == nil {
+			return nil, &controlError{http.StatusNotFound, "No available session to peek in this workspace"}
+		}
+	} else {
+		for i := range candidates {
+			if candidates[i].ID == req.SessionID {
+				target = &candidates[i]
+				break
+			}
+		}
+		if target == nil {
+			return nil, &controlError{http.StatusNotFound, "Session is unavailable in this workspace"}
+		}
+		if target.Pending {
+			return nil, &controlError{http.StatusConflict, "Session transcript is not available yet"}
+		}
+	}
+
+	turns := req.Turns
+	if turns <= 0 {
+		turns = 3
+	} else if turns > 20 {
+		turns = 20
+	}
+	rawEntries, err := s.adapters[target.Provider].ReadHistory(target.ID, turns)
+	if err != nil {
+		return nil, &controlError{http.StatusBadGateway, "Could not read " + target.Provider + " history"}
+	}
+	entries := make([]peekEntry, len(rawEntries))
+	for i, e := range rawEntries {
+		entries[i] = peekEntry{
+			TS:           e.TS,
+			Provider:     e.Provider,
+			Role:         e.Role,
+			Content:      e.Content,
+			FilesTouched: e.FilesTouched,
+		}
+	}
+	return map[string]any{
+		"session": map[string]any{
+			"provider":   target.Provider,
+			"session_id": target.ID,
+			"title":      target.Title,
+			"updated_at": target.UpdatedAt,
+		},
+		"turns":   turns,
+		"entries": entries,
+	}, nil
 }
 
 func firstNonempty(values ...string) string {

@@ -28,7 +28,7 @@ func main() {
 
 func run(args []string, in io.Reader, out, stderr io.Writer) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprintln(out, "agentbridge install | uninstall | doctor | hook <antigravity|codex> <event> | mcp-stdio | status | link | unlink | prune")
+		fmt.Fprintln(out, "agentbridge install | uninstall | doctor | hook <antigravity|codex> <event> | mcp-stdio | status | link | unlink | prune | peek")
 		return nil
 	}
 	switch args[0] {
@@ -44,7 +44,7 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 		return doctorCmd(args[1:], out, stderr)
 	case "mcp-stdio":
 		return stdio(args[1:], in, out, stderr)
-	case "status", "link", "unlink", "prune":
+	case "status", "link", "unlink", "prune", "peek":
 		return control(args[0], args[1:], out, stderr)
 	default:
 		return fmt.Errorf("unknown command %q", args[0])

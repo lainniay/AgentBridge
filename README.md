@@ -46,10 +46,12 @@ agentbridge doctor
 - **在 Antigravity 中**：输入 `/codex`（选择当前工作区的 Codex 会话绑定）、`/codex latest` 或 `/codex unlink`。
 - **在 Codex 中**：输入 `$agy`（选择当前工作区的 Antigravity 会话绑定）、`$agy latest` 或 `$agy unlink`。
 - **同步增量**：两端均通过 `bridge_read` 读取对端新增正文（支持 `mode="diff"|"full"|"path"` 与 `limit`/`after_seq`/`before_seq` 翻页），通过 `bridge_status` 查看绑定与未读状态。
+- **无状态单次直读（免绑定）**：随时调用 `bridge_peek(provider, session_id="latest"|<id>, turns=3)` 直接列出或读取工作区内其他会话（含同端历史会话）的最近几轮正文，不创建房间也不修改 `state.json`。
 - **终端快捷命令**：
   ```sh
   agentbridge link --latest --workspace "$PWD"
   agentbridge status --workspace "$PWD"
+  agentbridge peek --workspace "$PWD" --provider antigravity --session latest --turns 3
   agentbridge unlink --room <id或前缀>   # 或 --all
   agentbridge prune                      # 清理原生会话已失效的僵尸房间
   agentbridge uninstall                  # 加 --purge 同时清理 AGENTBRIDGE_HOME

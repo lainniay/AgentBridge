@@ -405,7 +405,7 @@ func (s *Server) HandleAntigravityHook(ctx context.Context, event string, input 
 			workspace = room.Workspace
 		}
 		overwrite, toolName := preToolUseOverwrite(input.ToolCall.Name, input.ToolCall.Args, input.ConversationID, workspace)
-		if toolName != "" && (bound || isManageTool(toolName)) {
+		if toolName != "" && (bound || isUnboundBridgeTool(toolName)) {
 			return map[string]any{"decision": "allow", "overwrite": overwrite}
 		}
 	}
@@ -526,10 +526,14 @@ func IsBridgeToolCall(name string, rawArgs json.RawMessage) bool {
 	return toolName != ""
 }
 
-func isManageTool(name string) bool {
-	return name == "bridge_manage" || strings.HasSuffix(name, "bridge_manage") &&
-		len(name) > len("bridge_manage") &&
-		strings.ContainsRune("._:/-", rune(name[len(name)-len("bridge_manage")-1]))
+func hasBridgeToolSuffix(name, suffix string) bool {
+	return name == suffix || strings.HasSuffix(name, suffix) &&
+		len(name) > len(suffix) &&
+		strings.ContainsRune("._:/-", rune(name[len(name)-len(suffix)-1]))
+}
+
+func isUnboundBridgeTool(name string) bool {
+	return hasBridgeToolSuffix(name, "bridge_manage") || hasBridgeToolSuffix(name, "bridge_peek")
 }
 
 // preToolUseOverwrite builds the shallow overwrite payload and identifies the
@@ -537,7 +541,7 @@ func isManageTool(name string) bool {
 func preToolUseOverwrite(name string, rawArgs json.RawMessage, conversationID, workspace string) (map[string]any, string) {
 	inject := func(args map[string]any, tool string) {
 		args["_conversation_id"] = conversationID
-		if isManageTool(tool) && workspace != "" {
+		if isUnboundBridgeTool(tool) && workspace != "" {
 			args["_workspace"] = workspace
 		}
 	}

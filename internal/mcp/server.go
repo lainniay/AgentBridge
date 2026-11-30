@@ -39,6 +39,24 @@ type Manager interface {
 	Manage(context.Context, ManageRequest) (any, error)
 }
 
+type Peeker interface {
+	Peek(context.Context, PeekRequest) (any, error)
+}
+
+type PeekRequest struct {
+	Provider       string `json:"provider"`
+	SessionID      string `json:"session_id"`
+	Turns          int    `json:"turns"`
+	Workspace      string `json:"workspace"`
+	HostWorkspace  string `json:"_workspace"`
+	ConversationID string `json:"_conversation_id"`
+	SessionIDHint  string `json:"_session_id"`
+	ThreadID       string `json:"_thread_id"`
+	QueryProvider  string `json:"-"`
+	QuerySession   string `json:"-"`
+	QueryWorkspace string `json:"-"`
+}
+
 type ManageRequest struct {
 	Action         string `json:"action"`
 	TargetProvider string `json:"target_provider"`
@@ -244,6 +262,18 @@ func (s Server) tools() []map[string]any {
 			"description": "Manage room bindings in the current workspace: list peers, bind this session to a peer, or unbind.",
 			"inputSchema": input,
 		})
+		if _, ok := s.Manager.(Peeker); ok {
+			result = append(result, map[string]any{
+				"name":        "bridge_peek",
+				"description": "Statelessly list or read recent turns from another session in the current workspace without binding a room. Omit session_id (or pass 'list') to list candidates, or pass 'latest' or a session ID to read.",
+				"inputSchema": schema(map[string]any{
+					"provider":   map[string]any{"type": "string", "description": "Optional target provider ('codex' or 'antigravity'); defaults to peer provider"},
+					"session_id": map[string]any{"type": "string", "description": "Session ID to read, 'latest' for most recently active, or omit/'list' to list workspace sessions"},
+					"turns":      map[string]any{"type": "integer", "minimum": 1, "maximum": 20, "default": 3, "description": "Recent turns to read (default 3, max 20)"},
+					"workspace":  map[string]any{"type": "string", "description": "Optional workspace path override"},
+				}),
+			})
+		}
 	}
 	return result
 }
@@ -284,6 +314,11 @@ func (s Server) call(ctx context.Context, meta CallContext, raw json.RawMessage)
 	}
 	if call.Name == "bridge_manage" && s.Manager != nil {
 		return s.manage(ctx, meta, call.Arguments)
+	}
+	if call.Name == "bridge_peek" && s.Manager != nil {
+		if peeker, ok := s.Manager.(Peeker); ok {
+			return s.peek(ctx, meta, peeker, call.Arguments)
+		}
 	}
 	if call.Name != "bridge_status" && call.Name != "bridge_read" {
 		return nil, &rpcError{-32602, "Unknown tool or invalid parameters"}
@@ -373,6 +408,19 @@ func (s Server) call(ctx context.Context, meta CallContext, raw json.RawMessage)
 		"has_more":   result.HasMore,
 		"entries":    compactEntries(result.Entries),
 	}, nil), nil
+}
+
+func (s Server) peek(ctx context.Context, meta CallContext, peeker Peeker, raw json.RawMessage) (any, *rpcError) {
+	var args PeekRequest
+	if !objectParams(raw, &args) || args.Turns < 0 {
+		return nil, &rpcError{-32602, "Invalid peek arguments"}
+	}
+	args.QueryWorkspace, args.QueryProvider, args.QuerySession = meta.Workspace, meta.Provider, meta.SessionID
+	value, err := peeker.Peek(ctx, args)
+	if err != nil {
+		return map[string]any{"isError": true, "content": []map[string]string{{"type": "text", "text": err.Error()}}}, nil
+	}
+	return toolResult(value, nil), nil
 }
 
 func (s Server) manage(ctx context.Context, meta CallContext, raw json.RawMessage) (any, *rpcError) {

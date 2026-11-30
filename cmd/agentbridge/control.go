@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/lainniay/AgentBridge/internal/mcp"
 )
 
 func control(command string, args []string, out, stderr io.Writer) error {
@@ -153,6 +155,39 @@ func control(command string, args []string, out, stderr io.Writer) error {
 			ids = append(ids, r.ID)
 		}
 		result = map[string]any{"pruned": ids}
+
+	case "peek":
+		workspace := flags.String("workspace", cwd, "workspace path")
+		provider := flags.String("provider", "", "target provider (codex or antigravity)")
+		sessionID := flags.String("session", "list", "session ID, 'latest', or 'list'")
+		turns := flags.Int("turns", 3, "recent turns to read")
+		if err := flags.Parse(args); err != nil {
+			return err
+		}
+		if flags.NArg() > 0 {
+			return fmt.Errorf("unexpected %s arguments", command)
+		}
+		if *turns < 0 {
+			return errors.New("--turns must be nonnegative")
+		}
+		abs, err := filepath.Abs(*workspace)
+		if err != nil {
+			return err
+		}
+		service, err := openLocalService(context.Background(), *home, *codexHome, abs)
+		if err != nil {
+			return err
+		}
+		peekRes, err := service.Peek(context.Background(), mcp.PeekRequest{
+			Provider:  *provider,
+			SessionID: *sessionID,
+			Turns:     *turns,
+			Workspace: abs,
+		})
+		if err != nil {
+			return err
+		}
+		result = peekRes
 	}
 
 	data, err := json.Marshal(result)
