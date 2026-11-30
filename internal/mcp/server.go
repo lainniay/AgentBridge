@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"time"
 
@@ -20,9 +21,18 @@ const requestIDPattern = `^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA
 var requestID = regexp.MustCompile(requestIDPattern)
 
 type Server struct {
-	Hub       *hub.Hub
-	Workspace string
-	Manager   Manager
+	Hub        *hub.Hub
+	Workspace  string
+	Manager    Manager
+	BeforeRead func(ctx context.Context, roomID, participantID string)
+}
+
+type CallContext struct {
+	ProtocolVersion string
+	Provider        string
+	SessionID       string
+	Workspace       string
+	RequireSession  bool
 }
 
 type Manager interface {
@@ -82,19 +92,62 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reply(w, http.StatusBadRequest, nil, nil, &rpcError{-32700, "Invalid JSON"})
 		return
 	}
+	meta := callContextFromQuery(r.URL.Query(), r.Header.Get("MCP-Protocol-Version"))
+	resp, hasResp, status := s.process(r.Context(), meta, body)
+	if status == http.StatusBadRequest {
+		reply(w, http.StatusBadRequest, resp.ID, nil, resp.Error)
+		return
+	}
+	if !hasResp {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	reply(w, http.StatusOK, resp.ID, resp.Result, resp.Error)
+}
+
+func callContextFromQuery(q url.Values, version string) CallContext {
+	return CallContext{
+		ProtocolVersion: version,
+		Provider:        q.Get("provider"),
+		SessionID:       q.Get("session_id"),
+		Workspace:       q.Get("workspace"),
+		RequireSession:  q.Get("require_session") == "true",
+	}
+}
+
+// HandleMessage processes a single JSON-RPC 2.0 request/notification in-process
+// without HTTP overhead (used by mcp-stdio).
+func (s Server) HandleMessage(ctx context.Context, meta CallContext, body []byte) ([]byte, bool, string) {
+	if !json.Valid(body) {
+		raw, _ := json.Marshal(response{JSONRPC: "2.0", Error: &rpcError{-32700, "Invalid JSON"}})
+		return raw, true, meta.ProtocolVersion
+	}
+	resp, hasResp, _ := s.process(ctx, meta, body)
+	if !hasResp {
+		return nil, false, meta.ProtocolVersion
+	}
+	version := meta.ProtocolVersion
+	if m, ok := resp.Result.(map[string]any); ok {
+		if pv, ok := m["protocolVersion"].(string); ok && pv != "" {
+			version = pv
+		}
+	}
+	raw, _ := json.Marshal(resp)
+	return raw, true, version
+}
+
+func (s Server) process(ctx context.Context, meta CallContext, body []byte) (response, bool, int) {
 	var req request
 	if json.Unmarshal(body, &req) != nil || req.JSONRPC != "2.0" || !validID(req.ID) ||
 		(req.Method == "" && (len(req.ID) == 0 || (len(req.Result) == 0) == (len(req.Error) == 0))) ||
 		(req.Method != "" && (len(req.Result) != 0 || len(req.Error) != 0)) {
-		reply(w, http.StatusBadRequest, nil, nil, &rpcError{-32600, "Invalid Request"})
-		return
+		return response{JSONRPC: "2.0", Error: &rpcError{-32600, "Invalid Request"}}, true, http.StatusBadRequest
 	}
 	if len(req.ID) == 0 || req.Method == "" {
-		w.WriteHeader(http.StatusAccepted)
-		return
+		return response{}, false, http.StatusAccepted
 	}
-	result, rpcErr := s.dispatch(r, req)
-	reply(w, http.StatusOK, req.ID, result, rpcErr)
+	result, rpcErr := s.dispatch(ctx, meta, req)
+	return response{JSONRPC: "2.0", ID: req.ID, Result: result, Error: rpcErr}, true, http.StatusOK
 }
 
 func validID(id json.RawMessage) bool {
@@ -119,7 +172,7 @@ func reply(w http.ResponseWriter, status int, id json.RawMessage, result any, er
 	_ = json.NewEncoder(w).Encode(response{JSONRPC: "2.0", ID: id, Result: result, Error: err})
 }
 
-func (s Server) dispatch(r *http.Request, req request) (any, *rpcError) {
+func (s Server) dispatch(ctx context.Context, meta CallContext, req request) (any, *rpcError) {
 	switch req.Method {
 	case "initialize":
 		var params struct {
@@ -134,14 +187,14 @@ func (s Server) dispatch(r *http.Request, req request) (any, *rpcError) {
 		return map[string]any{
 			"protocolVersion": params.ProtocolVersion,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]string{"name": "AgentBridge", "version": "0.1.0"},
+			"serverInfo":      map[string]string{"name": "AgentBridge", "version": "0.2.0"},
 		}, nil
 	case "ping":
 		return map[string]any{}, nil
 	case "tools/list":
 		return map[string]any{"tools": s.tools()}, nil
 	case "tools/call":
-		return s.call(r, req.Params)
+		return s.call(ctx, meta, req.Params)
 	default:
 		return nil, &rpcError{-32601, "Method not found"}
 	}
@@ -221,7 +274,7 @@ func compactEntries(entries []blackboard.Entry) []readEntry {
 	return out
 }
 
-func (s Server) call(r *http.Request, raw json.RawMessage) (any, *rpcError) {
+func (s Server) call(ctx context.Context, meta CallContext, raw json.RawMessage) (any, *rpcError) {
 	var call struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
@@ -230,7 +283,7 @@ func (s Server) call(r *http.Request, raw json.RawMessage) (any, *rpcError) {
 		return nil, &rpcError{-32602, "Invalid parameters"}
 	}
 	if call.Name == "bridge_manage" && s.Manager != nil {
-		return s.manage(r, call.Arguments)
+		return s.manage(ctx, meta, call.Arguments)
 	}
 	if call.Name != "bridge_status" && call.Name != "bridge_read" {
 		return nil, &rpcError{-32602, "Unknown tool or invalid parameters"}
@@ -274,8 +327,7 @@ func (s Server) call(r *http.Request, raw json.RawMessage) (any, *rpcError) {
 			return nil, &rpcError{-32602, "Invalid read mode"}
 		}
 	}
-	query := r.URL.Query()
-	provider, session, workspace := query.Get("provider"), query.Get("session_id"), query.Get("workspace")
+	provider, session, workspace := meta.Provider, meta.SessionID, meta.Workspace
 	switch {
 	case args.ConversationID != "":
 		provider, session, workspace = "antigravity", args.ConversationID, ""
@@ -287,12 +339,15 @@ func (s Server) call(r *http.Request, raw json.RawMessage) (any, *rpcError) {
 		workspace = s.Workspace
 	}
 	// Workspace-less fallback is allowed only for a concrete session identity.
-	if session == "" && (workspace == "" || query.Get("require_session") == "true") {
+	if session == "" && (workspace == "" || meta.RequireSession) {
 		return toolResult(hub.Status{}, nil), nil
 	}
 	room, participant, ok := s.Hub.Resolve(workspace, provider, session)
 	if !ok {
 		return toolResult(hub.Status{}, nil), nil
+	}
+	if s.BeforeRead != nil {
+		s.BeforeRead(ctx, room.ID, participant.ID)
 	}
 	if call.Name == "bridge_status" {
 		status, err := s.Hub.Status(room.ID, participant.ID)
@@ -320,7 +375,7 @@ func (s Server) call(r *http.Request, raw json.RawMessage) (any, *rpcError) {
 	}, nil), nil
 }
 
-func (s Server) manage(r *http.Request, raw json.RawMessage) (any, *rpcError) {
+func (s Server) manage(ctx context.Context, meta CallContext, raw json.RawMessage) (any, *rpcError) {
 	var args ManageRequest
 	if !objectParams(raw, &args) || args.BackfillTurns < 0 ||
 		(args.RequestID != "" && !requestID.MatchString(args.RequestID)) {
@@ -335,9 +390,8 @@ func (s Server) manage(r *http.Request, raw json.RawMessage) (any, *rpcError) {
 	default:
 		return nil, &rpcError{-32602, "action must be list, bind, or unbind"}
 	}
-	q := r.URL.Query()
-	args.QueryWorkspace, args.QueryProvider, args.QuerySession = q.Get("workspace"), q.Get("provider"), q.Get("session_id")
-	value, err := s.Manager.Manage(r.Context(), args)
+	args.QueryWorkspace, args.QueryProvider, args.QuerySession = meta.Workspace, meta.Provider, meta.SessionID
+	value, err := s.Manager.Manage(ctx, args)
 	if err != nil {
 		return map[string]any{"isError": true, "content": []map[string]string{{"type": "text", "text": err.Error()}}}, nil
 	}

@@ -57,13 +57,13 @@ func TestInstallUninstallAndDoctor(t *testing.T) {
 		t.Fatalf("install output missing AGENTBRIDGE_HOME %q: %s", abHome, out.String())
 	}
 
-	// Doctor against a non-listening endpoint reports FAIL for Daemon.
+	// Doctor verifies installation and reports daemonless Rooms status.
 	out.Reset()
-	if err := doctorCmd([]string{"--plugin-dir", pluginDir, "--codex-home", codexHome}, &out, &stderr, "http://127.0.0.1:1"); err != nil {
+	if err := doctorCmd([]string{"--plugin-dir", pluginDir, "--codex-home", codexHome}, &out, &stderr); err != nil {
 		t.Fatalf("doctor failed: %v", err)
 	}
 	report := out.String()
-	if !strings.Contains(report, "[OK]   Plugin binary") || !strings.Contains(report, "[OK]   Codex $agy skill") || !strings.Contains(report, "[FAIL] Daemon") {
+	if !strings.Contains(report, "[OK]   Plugin binary") || !strings.Contains(report, "[OK]   Codex $agy skill") || !strings.Contains(report, "[OK]   Codex hooks") || !strings.Contains(report, "[OK]   Rooms") {
 		t.Fatalf("unexpected doctor report:\n%s", report)
 	}
 
@@ -95,6 +95,10 @@ func TestWorkspaceInstallUninstallAndDoctor(t *testing.T) {
 	}
 	existingConfig := filepath.Join(workspace, ".codex", "config.toml")
 	if err := os.WriteFile(existingConfig, []byte("model = \"gpt-5.4\"\n\n[mcp_servers.other]\ncommand = \"other-mcp\"\n\n[mcp_servers.\"agentbridge\"]\ncommand = \"/stale/bin\"\n\n[mcp_servers.agentbridge.env]\nFOO = \"bar\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	existingHooks := filepath.Join(workspace, ".codex", "hooks.json")
+	if err := os.WriteFile(existingHooks, []byte(`{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo custom"}]}]}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	fakeBin := filepath.Join(t.TempDir(), "fake-agentbridge")
@@ -151,11 +155,11 @@ func TestWorkspaceInstallUninstallAndDoctor(t *testing.T) {
 	}
 
 	out.Reset()
-	if err := doctorCmd([]string{"--workspace", workspace}, &out, &stderr, "http://127.0.0.1:1"); err != nil {
+	if err := doctorCmd([]string{"--workspace", workspace}, &out, &stderr); err != nil {
 		t.Fatalf("workspace doctor failed: %v", err)
 	}
 	report := out.String()
-	if !strings.Contains(report, "[OK]   Codex project MCP") || !strings.Contains(report, "[OK]   Codex $agy skill") {
+	if !strings.Contains(report, "[OK]   Codex project MCP") || !strings.Contains(report, "[OK]   Codex hooks") || !strings.Contains(report, "[OK]   Codex $agy skill") {
 		t.Fatalf("unexpected workspace doctor report:\n%s", report)
 	}
 
@@ -172,6 +176,13 @@ func TestWorkspaceInstallUninstallAndDoctor(t *testing.T) {
 	}
 	if strings.Contains(string(cfgBytes), "agentbridge") || !strings.Contains(string(cfgBytes), "[mcp_servers.other]") {
 		t.Fatalf("unexpected config.toml after uninstall:\n%s", string(cfgBytes))
+	}
+	hooksBytes, err := os.ReadFile(existingHooks)
+	if err != nil {
+		t.Fatalf("uninstall removed unrelated project hooks.json: %v", err)
+	}
+	if strings.Contains(string(hooksBytes), "agentbridge") || !strings.Contains(string(hooksBytes), "echo custom") {
+		t.Fatalf("unexpected hooks.json after uninstall:\n%s", string(hooksBytes))
 	}
 
 	// Uninstall when config.toml only held agentbridge should remove config.toml and empty .codex.

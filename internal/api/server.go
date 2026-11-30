@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -15,22 +14,14 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/lainniay/AgentBridge/internal/adapter"
 	"github.com/lainniay/AgentBridge/internal/adapter/antigravity"
+	"github.com/lainniay/AgentBridge/internal/adapter/codex"
 	"github.com/lainniay/AgentBridge/internal/blackboard"
 	"github.com/lainniay/AgentBridge/internal/hub"
 	"github.com/lainniay/AgentBridge/internal/mcp"
 )
-
-type WatcherStatus struct {
-	RoomID    string `json:"room_id"`
-	Provider  string `json:"provider"`
-	SessionID string `json:"session_id"`
-	LastError string `json:"last_error,omitempty"`
-}
 
 type Server struct {
 	hub       *hub.Hub
@@ -38,60 +29,44 @@ type Server struct {
 	agy       *antigravity.Adapter
 	workspace string
 	ctx       context.Context
-
-	mu          sync.Mutex
-	watches     map[string]context.CancelFunc
-	watchers    sync.WaitGroup
-	notices     map[string]invocationNotice
-	watchMu     sync.Mutex
-	watchStates map[string]WatcherStatus
 }
 
 func New(ctx context.Context, h *hub.Hub, workspace string, agy *antigravity.Adapter, adapters ...adapter.AgentAdapter) *Server {
-	s := &Server{hub: h, workspace: workspace, ctx: ctx, agy: agy,
-		adapters:    make(map[string]adapter.AgentAdapter),
-		watches:     make(map[string]context.CancelFunc),
-		watchStates: make(map[string]WatcherStatus),
-		notices:     make(map[string]invocationNotice)}
+	s := &Server{
+		hub:       h,
+		workspace: workspace,
+		ctx:       ctx,
+		agy:       agy,
+		adapters:  make(map[string]adapter.AgentAdapter),
+	}
 	s.adapters[agy.Provider()] = agy
 	for _, a := range adapters {
 		s.adapters[a.Provider()] = a
 	}
-	s.syncWatches()
 	return s
 }
 
-func (s *Server) WatcherStatuses() []WatcherStatus {
-	s.watchMu.Lock()
-	defer s.watchMu.Unlock()
-	out := make([]WatcherStatus, 0, len(s.watchStates))
-	for _, st := range s.watchStates {
-		out = append(out, st)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].RoomID != out[j].RoomID {
-			return out[i].RoomID < out[j].RoomID
-		}
-		return out[i].SessionID < out[j].SessionID
-	})
-	return out
-}
+// Wait is kept as a no-op for callers that previously waited on background watchers.
+func (s *Server) Wait() {}
 
-// Wait blocks until canceled live watchers have stopped.
-func (s *Server) Wait() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.watchers.Wait()
+func (s *Server) MCPServer() mcp.Server {
+	return mcp.Server{
+		Hub:       s.hub,
+		Workspace: s.workspace,
+		Manager:   s,
+		BeforeRead: func(ctx context.Context, roomID, participantID string) {
+			s.SyncRoomPeers(ctx, roomID, participantID)
+		},
+	}
 }
 
 func (s *Server) Handler(listenHost string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"status":   "ok",
-			"home":     s.hub.Home(),
-			"rooms":    len(s.hub.Rooms("")),
-			"watchers": s.WatcherStatuses(),
+			"status": "ok",
+			"home":   s.hub.Home(),
+			"rooms":  len(s.hub.Rooms("")),
 		})
 	})
 	mux.HandleFunc("GET /api/sessions", s.sessions)
@@ -100,7 +75,7 @@ func (s *Server) Handler(listenHost string) http.Handler {
 	mux.HandleFunc("POST /api/rooms/detach", s.detach)
 	mux.HandleFunc("GET /api/rooms/{id}/blackboard", s.blackboard)
 	mux.HandleFunc("POST /api/hooks/antigravity", s.hook)
-	mux.Handle("/mcp", mcp.Server{Hub: s.hub, Workspace: s.workspace, Manager: s})
+	mux.Handle("/mcp", s.MCPServer())
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !localRequest(r, listenHost) {
 			fail(w, http.StatusForbidden, "Invalid Host or Origin")
@@ -232,8 +207,6 @@ func (s *Server) bind(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "Invalid workspace, participants, latest, or backfill_turns")
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	room, err := s.bindSessions(r.Context(), workspace, req)
 	if err != nil {
 		stateError(w, err)
@@ -250,24 +223,90 @@ func (s *Server) detach(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.hub.DetachParticipant(req.RoomID, req.ParticipantID); err != nil {
 		stateError(w, err)
 		return
 	}
-	delete(s.notices, req.ParticipantID)
-	s.syncWatches()
 	writeJSON(w, http.StatusOK, map[string]bool{"detached": true})
 }
 
 func (s *Server) blackboard(w http.ResponseWriter, r *http.Request) {
-	entries, err := s.hub.Blackboard(r.PathValue("id"))
+	id := r.PathValue("id")
+	s.SyncRoomPeers(r.Context(), id, "")
+	entries, err := s.hub.Blackboard(id)
 	if err != nil {
 		stateError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"entries": append([]blackboard.Entry{}, entries...)})
+}
+
+// Local CLI helpers for direct in-process execution without HTTP.
+
+func (s *Server) Rooms(workspace string) ([]hub.Room, error) {
+	if strings.TrimSpace(workspace) == "" {
+		return s.hub.Rooms(""), nil
+	}
+	ws, err := s.requestWorkspace(workspace)
+	if err != nil {
+		return nil, err
+	}
+	return s.hub.Rooms(ws), nil
+}
+
+func (s *Server) Bind(ctx context.Context, workspace, roomID string, latest bool, backfill int, agyID, codexID string) (hub.Room, error) {
+	ws, err := s.requestWorkspace(workspace)
+	if err != nil {
+		return hub.Room{}, err
+	}
+	var participants []sessionRef
+	if agyID != "" {
+		participants = append(participants, sessionRef{Provider: "antigravity", SessionID: agyID})
+	}
+	if codexID != "" {
+		participants = append(participants, sessionRef{Provider: "codex", SessionID: codexID})
+	}
+	return s.bindSessions(ctx, ws, bindRequest{
+		Workspace:     ws,
+		RoomID:        roomID,
+		Latest:        latest,
+		BackfillTurns: backfill,
+		Participants:  participants,
+	})
+}
+
+func (s *Server) DetachRoom(roomIDOrPrefix string) (hub.Room, error) {
+	return s.hub.DetachRoom(roomIDOrPrefix)
+}
+
+func (s *Server) DetachParticipant(roomIDOrPrefix, participantIDOrPrefix string) error {
+	return s.hub.DetachParticipant(roomIDOrPrefix, participantIDOrPrefix)
+}
+
+func (s *Server) PruneRooms(workspace string) ([]hub.Room, error) {
+	ws := ""
+	if strings.TrimSpace(workspace) != "" {
+		var err error
+		ws, err = s.requestWorkspace(workspace)
+		if err != nil {
+			return nil, err
+		}
+	}
+	live := make(map[string]map[string]bool, len(s.adapters))
+	for provider, a := range s.adapters {
+		sessions, err := a.ListSessions(ws)
+		if err != nil {
+			return nil, err
+		}
+		m := make(map[string]bool, len(sessions))
+		for _, sess := range sessions {
+			m[sess.ID] = true
+		}
+		live[provider] = m
+	}
+	return s.hub.PruneRooms(ws, func(provider, sessionID string) bool {
+		return live[provider][sessionID]
+	})
 }
 
 func stateError(w http.ResponseWriter, err error) {
@@ -282,96 +321,50 @@ func stateError(w http.ResponseWriter, err error) {
 	case errors.Is(err, hub.ErrInvalid):
 		fail(w, http.StatusBadRequest, err.Error())
 	default:
-		log.Printf("AgentBridge state: %v", err)
 		fail(w, http.StatusInternalServerError, "Could not update or read room state")
 	}
 }
 
-// Caller serializes room mutations and watcher reconciliation.
-func (s *Server) syncWatches() {
-	if s.ctx.Err() != nil {
+// SyncRoomPeers performs Pull-on-Read incremental synchronization for Codex
+// peers in the room, catching turns whose Stop hook did not fire (e.g. Esc).
+func (s *Server) SyncRoomPeers(ctx context.Context, roomID, excludeParticipantID string) {
+	if ctx.Err() != nil {
 		return
 	}
-	active := make(map[string]bool)
-	for _, room := range s.hub.Rooms("") {
-		for _, p := range room.Participants {
-			a, ok := s.adapters[p.Provider].(adapter.LiveAdapter)
-			if !ok {
-				continue
-			}
-			active[p.ID] = true
-			if _, ok := s.watches[p.ID]; ok {
-				continue
-			}
-			ctx, cancel := context.WithCancel(s.ctx)
-			s.watches[p.ID] = cancel
-			s.watchMu.Lock()
-			s.watchStates[p.ID] = WatcherStatus{RoomID: room.ID, Provider: p.Provider, SessionID: p.SessionID}
-			s.watchMu.Unlock()
-			s.watchers.Add(1)
-			go s.watch(ctx, a, room.ID, p)
-		}
-	}
-	for id, cancel := range s.watches {
-		if !active[id] {
-			cancel()
-			delete(s.watches, id)
-			s.watchMu.Lock()
-			delete(s.watchStates, id)
-			s.watchMu.Unlock()
-		}
-	}
-}
-
-func (s *Server) setWatcherError(participantID, msg string) {
-	s.watchMu.Lock()
-	defer s.watchMu.Unlock()
-	st, ok := s.watchStates[participantID]
+	cx, ok := s.adapters["codex"].(*codex.Adapter)
 	if !ok {
 		return
 	}
-	st.LastError = msg
-	s.watchStates[participantID] = st
-}
-
-func (s *Server) watch(ctx context.Context, a adapter.LiveAdapter, roomID string, p hub.Participant) {
-	defer s.watchers.Done()
-	lastLogged := ""
-	ingest := func(entry blackboard.Entry) error {
-		if err := ctx.Err(); err != nil {
-			return err
+	var target hub.Room
+	found := false
+	for _, r := range s.hub.Rooms("") {
+		if r.ID == roomID {
+			target = r
+			found = true
+			break
 		}
-		if lastLogged != "" {
-			lastLogged = ""
-			s.setWatcherError(p.ID, "")
-		}
-		return s.hub.IngestEntry(roomID, p.ID, entry)
 	}
-	for ctx.Err() == nil {
-		err := a.WatchSince(ctx, p.SessionID, p.CaptureSince, ingest)
-		if ctx.Err() != nil || errors.Is(err, hub.ErrParticipantNotFound) || errors.Is(err, hub.ErrRoomNotFound) {
-			return
+	if !found {
+		return
+	}
+	for _, peer := range target.Participants {
+		if peer.ID == excludeParticipantID || peer.Provider != "codex" {
+			continue
 		}
-		if err != nil {
-			msg := err.Error()
-			s.setWatcherError(p.ID, msg)
-			if msg != lastLogged {
-				lastLogged = msg
-				log.Printf("AgentBridge %s watcher (%s): %v", a.Provider(), p.SessionID, err)
-			}
+		entries, resolvedPath, size, modNano, changed, err := cx.SyncTranscript(
+			peer.SessionID, peer.TranscriptPath, target.Workspace, peer.CaptureSince, peer.SyncedSize, peer.SyncedModNano,
+		)
+		if err != nil || !changed {
+			continue
 		}
-		timer := time.NewTimer(time.Second)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
+		if len(entries) > 0 {
+			_ = s.hub.IngestEntries(target.ID, peer.ID, entries)
 		}
+		_ = s.hub.UpdateSyncState(target.ID, peer.ID, resolvedPath, size, modNano)
 	}
 }
 
 func (s *Server) hook(w http.ResponseWriter, r *http.Request) {
-	empty := map[string]any{}
 	var req struct {
 		antigravity.HookInput
 		EventName string `json:"hookEventName"`
@@ -379,7 +372,6 @@ func (s *Server) hook(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	input := req.HookInput
 	event := r.URL.Query().Get("event")
 	if event == "" {
 		switch req.EventName {
@@ -391,14 +383,17 @@ func (s *Server) hook(w http.ResponseWriter, r *http.Request) {
 			event = "stop"
 		}
 	}
+	writeJSON(w, http.StatusOK, s.HandleAntigravityHook(r.Context(), event, req.HookInput))
+}
+
+func (s *Server) HandleAntigravityHook(ctx context.Context, event string, input antigravity.HookInput) map[string]any {
+	empty := map[string]any{}
 	if input.ConversationID == "" || (event == "pre-invocation" && !input.IsInitialInvocation()) {
-		writeJSON(w, http.StatusOK, empty)
-		return
+		return empty
 	}
 	room, p, bound := s.hub.Resolve("", s.agy.Provider(), input.ConversationID)
 	if bound && !input.MatchesWorkspace(room.Workspace) {
-		writeJSON(w, http.StatusOK, empty)
-		return
+		return empty
 	}
 
 	if event == "pre-tool-use" {
@@ -411,39 +406,84 @@ func (s *Server) hook(w http.ResponseWriter, r *http.Request) {
 		}
 		overwrite, toolName := preToolUseOverwrite(input.ToolCall.Name, input.ToolCall.Args, input.ConversationID, workspace)
 		if toolName != "" && (bound || isManageTool(toolName)) {
-			writeJSON(w, http.StatusOK, map[string]any{"decision": "allow", "overwrite": overwrite})
-			return
+			return map[string]any{"decision": "allow", "overwrite": overwrite}
 		}
 	}
 	if !bound {
-		writeJSON(w, http.StatusOK, empty)
-		return
+		return empty
 	}
 
 	switch event {
 	case "pre-invocation":
-		if s.preInvocation(r.Context(), room.ID, p, input) {
-			writeJSON(w, http.StatusOK, map[string]any{"injectSteps": []any{
+		if s.preInvocation(ctx, room.ID, p, input) {
+			return map[string]any{"injectSteps": []any{
 				map[string]any{"systemMessage": map[string]string{
 					"systemMessage": "AgentBridge 有新消息，可调用 bridge_read 查看。",
 				}},
-			}})
-			return
+			}}
 		}
 	case "stop":
 		if input.IsCollectibleStop() {
 			entries, err := s.agy.HookEntries(input)
-			if err == nil && len(entries) != 0 && r.Context().Err() == nil {
+			if err == nil && len(entries) != 0 && ctx.Err() == nil {
 				_ = s.hub.IngestEntries(room.ID, p.ID, entries)
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, empty)
+	return empty
 }
 
-type invocationNotice struct {
-	turnID string
-	steps  int
+func (s *Server) HandleCodexHook(ctx context.Context, event string, input codex.HookInput) map[string]any {
+	empty := map[string]any{}
+	cx, ok := s.adapters["codex"].(*codex.Adapter)
+	if !ok || input.SessionID == "" {
+		return empty
+	}
+	room, p, bound := s.hub.Resolve("", cx.Provider(), input.SessionID)
+	if !bound || !input.MatchesWorkspace(room.Workspace) {
+		return empty
+	}
+
+	switch event {
+	case "user-prompt-submit":
+		entry := cx.HookUser(input)
+		if entry.NativeTurnID != "" && s.hub.IngestEntry(room.ID, p.ID, entry) != nil {
+			return empty
+		}
+		s.SyncRoomPeers(ctx, room.ID, p.ID)
+		status, err := s.hub.Status(room.ID, p.ID)
+		if err != nil {
+			return empty
+		}
+		for _, unread := range status.Unread {
+			if unread > 0 {
+				notify, err := s.hub.RecordNotice(room.ID, p.ID, input.TurnID, 0)
+				if err == nil && notify {
+					return map[string]any{
+						"hookSpecificOutput": map[string]string{
+							"hookEventName":     "UserPromptSubmit",
+							"additionalContext": "AgentBridge 有新消息，可调用 bridge_read 查看。",
+						},
+					}
+				}
+				break
+			}
+		}
+	case "stop":
+		if input.StopHookActive {
+			return empty
+		}
+		entries, err := cx.HookEntries(input, room.Workspace)
+		if err == nil && len(entries) != 0 && ctx.Err() == nil {
+			_ = s.hub.IngestEntries(room.ID, p.ID, entries)
+		}
+		if input.TranscriptPath != "" {
+			if info, statErr := os.Stat(input.TranscriptPath); statErr == nil {
+				_ = s.hub.UpdateSyncState(room.ID, p.ID, input.TranscriptPath, info.Size(), info.ModTime().UnixNano())
+			}
+		}
+	}
+	return empty
 }
 
 func (s *Server) preInvocation(ctx context.Context, roomID string, p hub.Participant, input antigravity.HookInput) bool {
@@ -454,40 +494,22 @@ func (s *Server) preInvocation(ctx context.Context, roomID string, p hub.Partici
 	if entry.NativeTurnID != "" && s.hub.IngestEntry(roomID, p.ID, entry) != nil {
 		return false
 	}
+	s.SyncRoomPeers(ctx, roomID, p.ID)
 	status, err := s.hub.Status(roomID, p.ID)
 	if err != nil {
 		return false
 	}
 	for _, unread := range status.Unread {
 		if unread > 0 {
-			notice := invocationNotice{turnID: entry.NativeTurnID}
+			steps := 0
 			if input.InitialNumSteps != nil {
-				notice.steps = *input.InitialNumSteps
+				steps = *input.InitialNumSteps
 			}
-			return s.recordNotice(p, notice)
+			notify, err := s.hub.RecordNotice(roomID, p.ID, entry.NativeTurnID, steps)
+			return err == nil && notify
 		}
 	}
 	return false
-}
-
-func (s *Server) recordNotice(p hub.Participant, notice invocationNotice) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, current, bound := s.hub.Resolve("", p.Provider, p.SessionID); !bound || current.ID != p.ID {
-		return false
-	}
-	last := s.notices[p.ID]
-	if last.turnID != "" && notice.turnID != "" {
-		if last.turnID == notice.turnID {
-			return false
-		}
-	} else if last.steps > 0 && last.steps == notice.steps {
-		return false
-	}
-	if notice.turnID != "" || notice.steps > 0 {
-		s.notices[p.ID] = notice
-	}
-	return true
 }
 
 var bridgeTool = regexp.MustCompile(`(^|[._:/-])bridge_[a-z0-9_]+$`)

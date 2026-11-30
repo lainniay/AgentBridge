@@ -2,53 +2,71 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
-	"time"
+	"strings"
 )
 
-func control(command string, args []string, out, stderr io.Writer, endpoint string) error {
+func control(command string, args []string, out, stderr io.Writer) error {
 	cwd, err := os.Getwd()
 	if err != nil {
 		return err
 	}
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(stderr)
-	var method, path string
-	var payload any
+	home := flags.String("home", "", "AgentBridge home directory override")
+	codexHome := flags.String("codex-home", "", "Codex home directory override")
+
+	var result any
 	switch command {
 	case "status":
 		workspace := flags.String("workspace", cwd, "workspace path")
 		if err := flags.Parse(args); err != nil {
 			return err
 		}
-		abs, err := filepath.Abs(*workspace)
+		if flags.NArg() > 0 {
+			return fmt.Errorf("unexpected %s arguments", command)
+		}
+		ws := ""
+		if strings.TrimSpace(*workspace) != "" {
+			ws, err = filepath.Abs(*workspace)
+			if err != nil {
+				return err
+			}
+		}
+		service, err := openLocalService(context.Background(), *home, *codexHome, ws)
 		if err != nil {
 			return err
 		}
-		method = http.MethodGet
-		path = "/api/rooms?" + url.Values{"workspace": {abs}}.Encode()
+		rooms, err := service.Rooms(ws)
+		if err != nil {
+			return err
+		}
+		result = map[string]any{"rooms": rooms}
+
 	case "link":
 		workspace := flags.String("workspace", cwd, "workspace path")
 		agyID := flags.String("antigravity", "", "Antigravity conversation ID")
 		codexID := flags.String("codex", "", "Codex session ID")
-		room := flags.String("room", "", "existing room ID for late join")
+		roomID := flags.String("room", "", "existing room ID for late join")
 		backfill := flags.Int("backfill-turns", 0, "history turns to import per session")
 		latest := flags.Bool("latest", false, "bind the latest available Antigravity and Codex sessions")
 		if err := flags.Parse(args); err != nil {
 			return err
 		}
+		if flags.NArg() > 0 {
+			return fmt.Errorf("unexpected %s arguments", command)
+		}
 		if *backfill < 0 {
 			return errors.New("--backfill-turns must be nonnegative")
 		}
-		if *latest && (*agyID != "" || *codexID != "" || *room != "") {
+		if *latest && (*agyID != "" || *codexID != "" || *roomID != "") {
 			return errors.New("--latest cannot be combined with --antigravity, --codex, or --room")
 		}
 		if !*latest && *agyID == "" && *codexID == "" {
@@ -58,67 +76,88 @@ func control(command string, args []string, out, stderr io.Writer, endpoint stri
 		if err != nil {
 			return err
 		}
-		var participants []map[string]string
-		for _, p := range []struct{ provider, id string }{{"antigravity", *agyID}, {"codex", *codexID}} {
-			if p.id != "" {
-				participants = append(participants, map[string]string{"provider": p.provider, "session_id": p.id})
-			}
-		}
-		method, path = http.MethodPost, "/api/rooms/bind"
-		if *latest {
-			payload = map[string]any{"workspace": abs, "latest": true, "backfill_turns": *backfill}
-		} else {
-			payload = map[string]any{"workspace": abs, "room_id": *room, "backfill_turns": *backfill, "participants": participants}
-		}
-	case "unlink":
-		room := flags.String("room", "", "room ID")
-		p := flags.String("participant", "", "participant ID")
-		if err := flags.Parse(args); err != nil {
-			return err
-		}
-		if *room == "" || *p == "" {
-			return errors.New("unlink requires --room and --participant")
-		}
-		method, path = http.MethodPost, "/api/rooms/detach"
-		payload = map[string]string{"room_id": *room, "participant_id": *p}
-	}
-	if flags.NArg() > 0 {
-		return fmt.Errorf("unexpected %s arguments", command)
-	}
-	var body io.Reader
-	if payload != nil {
-		data, err := json.Marshal(payload)
+		service, err := openLocalService(context.Background(), *home, *codexHome, abs)
 		if err != nil {
 			return err
 		}
-		body = bytes.NewReader(data)
-	}
-	req, err := http.NewRequest(method, endpoint+path, body)
-	if err != nil {
-		return err
-	}
-	if payload != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	client := httpClient(15*time.Second, time.Second)
-	defer client.CloseIdleConnections()
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode != http.StatusOK {
-		var reply struct {
-			Error string `json:"error"`
+		room, err := service.Bind(context.Background(), abs, *roomID, *latest, *backfill, *agyID, *codexID)
+		if err != nil {
+			return err
 		}
-		if json.Unmarshal(data, &reply) == nil && reply.Error != "" {
-			return fmt.Errorf("%s: %s", resp.Status, reply.Error)
+		result = room
+
+	case "unlink":
+		roomID := flags.String("room", "", "room ID or unique prefix")
+		participantID := flags.String("participant", "", "optional participant ID or unique prefix")
+		all := flags.Bool("all", false, "detach all rooms (filtered by --workspace if set)")
+		workspace := flags.String("workspace", "", "optional workspace filter for --all")
+		if err := flags.Parse(args); err != nil {
+			return err
 		}
-		return errors.New(resp.Status)
+		if flags.NArg() > 0 {
+			return fmt.Errorf("unexpected %s arguments", command)
+		}
+		service, err := openLocalService(context.Background(), *home, *codexHome, "")
+		if err != nil {
+			return err
+		}
+		if *all {
+			rooms, err := service.Rooms(*workspace)
+			if err != nil {
+				return err
+			}
+			detached := make([]string, 0, len(rooms))
+			for _, r := range rooms {
+				if _, err := service.DetachRoom(r.ID); err != nil {
+					return err
+				}
+				detached = append(detached, r.ID)
+			}
+			result = map[string]any{"detached_rooms": detached}
+			break
+		}
+		if *roomID == "" {
+			return errors.New("unlink requires --room or --all")
+		}
+		if *participantID == "" {
+			removed, err := service.DetachRoom(*roomID)
+			if err != nil {
+				return err
+			}
+			result = map[string]any{"detached_room": removed.ID}
+		} else {
+			if err := service.DetachParticipant(*roomID, *participantID); err != nil {
+				return err
+			}
+			result = map[string]bool{"detached": true}
+		}
+
+	case "prune":
+		workspace := flags.String("workspace", "", "optional workspace filter")
+		if err := flags.Parse(args); err != nil {
+			return err
+		}
+		if flags.NArg() > 0 {
+			return fmt.Errorf("unexpected %s arguments", command)
+		}
+		service, err := openLocalService(context.Background(), *home, *codexHome, "")
+		if err != nil {
+			return err
+		}
+		pruned, err := service.PruneRooms(*workspace)
+		if err != nil {
+			return err
+		}
+		ids := make([]string, 0, len(pruned))
+		for _, r := range pruned {
+			ids = append(ids, r.ID)
+		}
+		result = map[string]any{"pruned": ids}
+	}
+
+	data, err := json.Marshal(result)
+	if err != nil {
+		return err
 	}
 	var formatted bytes.Buffer
 	if err := json.Indent(&formatted, data, "", "  "); err != nil {

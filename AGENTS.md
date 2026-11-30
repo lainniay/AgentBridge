@@ -55,9 +55,9 @@
 
 ### 层级职责边界
 
-- **Control Plane（薄客户端）**：双端 Skill 通过对称 MCP 工具在原生会话内选择、绑定和解绑对端。CLI 通过本地 HTTP API 提供同类管理能力，包括 `link --latest` 快捷绑定。
-- **AgentBridge Hub（Go Daemon，核心）**：**严格保持 Provider 无关**（`internal/hub` 与 `internal/blackboard` 中不得硬编码 Antigravity 或 Codex 专属逻辑）。
-- **Agent Adapters（运行时适配器）**：吸收各宿主平台在日志格式、Hook 能力、身份注入与主动激活机制上的差异。
+- **Control Plane & Runtime（无 Daemon 直连）**：双端 Hook（Antigravity `hooks.json` / Codex `hooks.json`）、`mcp-stdio` 与 CLI（`status`/`link`/`unlink`/`prune`）均在进程内直接运行，通过 `${AGENTBRIDGE_HOME}/.lock`（OS 级 `flock`）并发读写本地黑板，同时在读前执行轻量 Pull-on-Read 增量同步兜底。
+- **AgentBridge Hub（Go，核心）**：**严格保持 Provider 无关**（`internal/hub` 与 `internal/blackboard` 中不得硬编码 Antigravity 或 Codex 专属逻辑）。
+- **Agent Adapters（运行时适配器）**：吸收各宿主平台在日志格式、Hook 能力、身份注入与增量同步机制上的差异。
 
 ---
 

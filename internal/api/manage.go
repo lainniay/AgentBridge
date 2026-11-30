@@ -152,9 +152,6 @@ func (s *Server) commitBinding(ctx context.Context, d discovery, since time.Time
 		}
 		room, err = s.hub.JoinRoom(roomID, bindings)
 	}
-	if err == nil {
-		s.syncWatches()
-	}
 	return room, err
 }
 
@@ -168,8 +165,6 @@ func (s *Server) Manage(ctx context.Context, req mcp.ManageRequest) (any, error)
 	if req.Action != "list" && identityErr != nil {
 		return nil, identityErr
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -189,13 +184,6 @@ func (s *Server) Manage(ctx context.Context, req mcp.ManageRequest) (any, error)
 		if err := s.hub.UnbindParticipant(room.ID, participant.ID); err != nil {
 			return nil, err
 		}
-		delete(s.notices, participant.ID)
-		if len(room.Participants) == 2 {
-			for _, member := range room.Participants {
-				delete(s.notices, member.ID)
-			}
-		}
-		s.syncWatches()
 		return map[string]bool{"unbound": true}, nil
 	}
 

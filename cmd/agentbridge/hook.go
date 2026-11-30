@@ -1,31 +1,49 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
 	"io"
-	"net/http"
 	"time"
 
 	"github.com/lainniay/AgentBridge/internal/adapter/antigravity"
+	"github.com/lainniay/AgentBridge/internal/adapter/codex"
 	"github.com/lainniay/AgentBridge/internal/api"
 )
 
-var hookClient = httpClient(250*time.Millisecond, 30*time.Millisecond)
-
-func runHook(in io.Reader, out io.Writer, endpoint, event string) {
-	_, _ = out.Write(append(hookResponse(in, endpoint, event), '\n'))
+func runHook(in io.Reader, out io.Writer, provider, event string, args []string) {
+	_, _ = out.Write(append(hookResponse(in, provider, event, args), '\n'))
 }
 
-func hookResponse(in io.Reader, endpoint, event string) []byte {
+func hookResponse(in io.Reader, provider, event string, args []string) []byte {
 	empty := []byte("{}")
-	switch event {
-	case "pre-tool-use", "pre-invocation", "stop":
+	switch provider {
+	case "antigravity":
+		switch event {
+		case "pre-tool-use", "pre-invocation", "stop":
+		default:
+			return empty
+		}
+	case "codex":
+		switch event {
+		case "user-prompt-submit", "stop":
+		default:
+			return empty
+		}
 	default:
 		return empty
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 275*time.Millisecond)
+
+	flags := flag.NewFlagSet("hook", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	home := flags.String("home", "", "AgentBridge home directory override")
+	codexHome := flags.String("codex-home", "", "Codex home directory override")
+	if flags.Parse(args) != nil || flags.NArg() != 0 {
+		return empty
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	type bodyResult struct {
 		raw []byte
@@ -46,36 +64,47 @@ func hookResponse(in io.Reader, endpoint, event string) []byte {
 		}
 		raw = result.raw
 	}
-	var input antigravity.HookInput
-	if json.Unmarshal(raw, &input) != nil || input.ConversationID == "" {
-		return empty
+
+	switch provider {
+	case "antigravity":
+		var input antigravity.HookInput
+		if json.Unmarshal(raw, &input) != nil || input.ConversationID == "" {
+			return empty
+		}
+		if (event == "pre-tool-use" && !api.IsBridgeToolCall(input.ToolCall.Name, input.ToolCall.Args)) ||
+			(event == "pre-invocation" && !input.IsInitialInvocation()) ||
+			(event == "stop" && !input.IsCollectibleStop()) {
+			return empty
+		}
+		service, err := openLocalService(ctx, *home, *codexHome, "")
+		if err != nil {
+			return empty
+		}
+		reply := service.HandleAntigravityHook(ctx, event, input)
+		encoded, err := json.Marshal(reply)
+		if err != nil {
+			return empty
+		}
+		return encoded
+
+	case "codex":
+		var input codex.HookInput
+		if json.Unmarshal(raw, &input) != nil || input.SessionID == "" {
+			return empty
+		}
+		if event == "stop" && input.StopHookActive {
+			return empty
+		}
+		service, err := openLocalService(ctx, *home, *codexHome, "")
+		if err != nil {
+			return empty
+		}
+		reply := service.HandleCodexHook(ctx, event, input)
+		encoded, err := json.Marshal(reply)
+		if err != nil {
+			return empty
+		}
+		return encoded
 	}
-	if (event == "pre-tool-use" && !api.IsBridgeToolCall(input.ToolCall.Name, input.ToolCall.Args)) ||
-		(event == "pre-invocation" && !input.IsInitialInvocation()) ||
-		(event == "stop" && !input.IsCollectibleStop()) {
-		return empty
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+"/api/hooks/antigravity?event="+event, bytes.NewReader(raw))
-	if err != nil {
-		return empty
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := hookClient.Do(req)
-	if err != nil {
-		return empty
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || event == "stop" {
-		return empty
-	}
-	reply, err := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
-	var obj map[string]json.RawMessage
-	if err != nil || json.Unmarshal(reply, &obj) != nil || obj == nil {
-		return empty
-	}
-	result, err := json.Marshal(obj)
-	if err != nil {
-		return empty
-	}
-	return result
+	return empty
 }

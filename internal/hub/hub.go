@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -25,11 +26,16 @@ var (
 )
 
 type Participant struct {
-	ID           string    `json:"id"`
-	Provider     string    `json:"provider"`
-	SessionID    string    `json:"session_id"`
-	ReadCursor   uint64    `json:"read_cursor"`
-	CaptureSince time.Time `json:"capture_since"`
+	ID              string    `json:"id"`
+	Provider        string    `json:"provider"`
+	SessionID       string    `json:"session_id"`
+	ReadCursor      uint64    `json:"read_cursor"`
+	CaptureSince    time.Time `json:"capture_since"`
+	LastNoticeTurn  string    `json:"last_notice_turn,omitempty"`
+	LastNoticeSteps int       `json:"last_notice_steps,omitempty"`
+	TranscriptPath  string    `json:"transcript_path,omitempty"`
+	SyncedSize      int64     `json:"synced_size,omitempty"`
+	SyncedModNano   int64     `json:"synced_mod_nano,omitempty"`
 }
 
 type Room struct {
@@ -83,12 +89,14 @@ type ReadResult struct {
 }
 
 type Hub struct {
-	mu       sync.Mutex
-	home     string
-	roomsDir string
-	state    string
-	rooms    map[string]Room
-	boards   map[string]*blackboard.Store
+	mu        sync.Mutex
+	home      string
+	roomsDir  string
+	state     string
+	stateInfo fs.FileInfo
+	rooms     map[string]Room
+	boards    map[string]*blackboard.Store
+	boardInfo map[string]fs.FileInfo
 }
 
 type storedState struct {
@@ -122,34 +130,91 @@ func Open(homeDir string) (*Hub, error) {
 	}
 	path := filepath.Join(dir, "state.json")
 	h := &Hub{
-		home:     dir,
-		roomsDir: filepath.Join(dir, "rooms"),
-		state:    path,
-		rooms:    make(map[string]Room),
-		boards:   make(map[string]*blackboard.Store),
+		home:      dir,
+		roomsDir:  filepath.Join(dir, "rooms"),
+		state:     path,
+		rooms:     make(map[string]Room),
+		boards:    make(map[string]*blackboard.Store),
+		boardInfo: make(map[string]fs.FileInfo),
 	}
-	data, err := os.ReadFile(path)
+	if err := h.withLock(false, func() error { return nil }); err != nil {
+		return nil, err
+	}
+	return h, nil
+}
+
+func (h *Hub) withLock(create bool, fn func() error) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if !create {
+		if _, err := os.Stat(h.state); errors.Is(err, os.ErrNotExist) {
+			h.resetLocked()
+			return fn()
+		}
+	}
+	if err := os.MkdirAll(h.home, 0o700); err != nil {
+		return err
+	}
+	unlock, err := acquireFileLock(h.home)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := h.reloadLocked(); err != nil {
+		return err
+	}
+	return fn()
+}
+
+func (h *Hub) resetLocked() {
+	if h.stateInfo != nil || len(h.rooms) > 0 || len(h.boards) > 0 {
+		h.stateInfo = nil
+		h.rooms = make(map[string]Room)
+		h.boards = make(map[string]*blackboard.Store)
+		h.boardInfo = make(map[string]fs.FileInfo)
+	}
+}
+
+func (h *Hub) reloadLocked() error {
+	info, err := os.Stat(h.state)
 	if errors.Is(err, os.ErrNotExist) {
-		return h, nil
+		h.resetLocked()
+		return nil
 	}
 	if err != nil {
-		return nil, err
+		return err
+	}
+	if h.stateInfo != nil && os.SameFile(h.stateInfo, info) &&
+		info.Size() == h.stateInfo.Size() && info.ModTime().Equal(h.stateInfo.ModTime()) {
+		return nil
+	}
+	data, err := os.ReadFile(h.state)
+	if errors.Is(err, os.ErrNotExist) {
+		h.resetLocked()
+		return nil
+	}
+	if err != nil {
+		return err
 	}
 	var state storedState
 	if err := json.Unmarshal(data, &state); err != nil {
-		return nil, fmt.Errorf("decode state: %w", err)
+		return fmt.Errorf("decode state: %w", err)
 	}
+	rooms := make(map[string]Room, len(state.Rooms))
 	for _, room := range state.Rooms {
 		if len(room.Participants) == 0 {
 			continue
 		}
 		room.Workspace, err = workspacePath(room.Workspace)
 		if err != nil {
-			return nil, fmt.Errorf("decode room %q workspace: %w", room.ID, err)
+			return fmt.Errorf("decode room %q workspace: %w", room.ID, err)
 		}
-		h.rooms[room.ID] = room
+		rooms[room.ID] = room
 	}
-	return h, nil
+	h.rooms = rooms
+	h.stateInfo = info
+	return nil
 }
 
 func (h *Hub) Home() string     { return h.home }
@@ -164,19 +229,27 @@ func (h *Hub) BindRoom(workspace string, bindings []Binding) (Room, error) {
 	if err != nil {
 		return Room{}, err
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.join(Room{ID: id, Workspace: workspace}, bindings, true)
+	var room Room
+	err = h.withLock(true, func() error {
+		var joinErr error
+		room, joinErr = h.join(Room{ID: id, Workspace: workspace}, bindings, true)
+		return joinErr
+	})
+	return room, err
 }
 
 func (h *Hub) JoinRoom(roomID string, bindings []Binding) (Room, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	room, ok := h.rooms[roomID]
-	if !ok {
-		return Room{}, ErrRoomNotFound
-	}
-	return h.join(room.clone(), bindings, false)
+	var joined Room
+	err := h.withLock(true, func() error {
+		room, ok := h.rooms[roomID]
+		if !ok {
+			return ErrRoomNotFound
+		}
+		var joinErr error
+		joined, joinErr = h.join(room.clone(), bindings, false)
+		return joinErr
+	})
+	return joined, err
 }
 
 func (h *Hub) join(room Room, bindings []Binding, newRoom bool) (Room, error) {
@@ -224,12 +297,33 @@ func (h *Hub) join(room Room, bindings []Binding, newRoom bool) (Room, error) {
 	if err != nil {
 		if newRoom {
 			delete(h.boards, room.ID)
+			delete(h.boardInfo, room.ID)
 			err = errors.Join(err, board.DiscardEmpty())
 		}
 		return Room{}, err
 	}
+	h.refreshBoardInfo(room.ID)
 	h.rooms[room.ID] = room
 	return room.clone(), nil
+}
+
+func (h *Hub) DetachRoom(roomIDOrPrefix string) (Room, error) {
+	var removed Room
+	err := h.withLock(false, func() error {
+		room, err := h.resolveRoomPrefixLocked(roomIDOrPrefix)
+		if err != nil {
+			return err
+		}
+		if err := h.saveWithout(room.ID); err != nil {
+			return err
+		}
+		delete(h.rooms, room.ID)
+		delete(h.boards, room.ID)
+		delete(h.boardInfo, room.ID)
+		removed = room.clone()
+		return nil
+	})
+	return removed, err
 }
 
 func (h *Hub) DetachParticipant(roomID, participantID string) error {
@@ -242,36 +336,200 @@ func (h *Hub) UnbindParticipant(roomID, participantID string) error {
 }
 
 func (h *Hub) detachParticipant(roomID, participantID string, detachCompanion bool) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	room, exists := h.rooms[roomID]
-	if !exists {
-		return ErrRoomNotFound
-	}
-	index := room.participantIndex(participantID)
-	if index < 0 {
-		return ErrParticipantNotFound
-	}
-	if detachCompanion && len(room.Participants) <= 2 {
-		room.Participants = []Participant{}
-	} else {
-		room = room.clone()
-		room.Participants = slices.Delete(room.Participants, index, index+1)
-	}
-	if len(room.Participants) == 0 {
-		if err := h.saveWithout(roomID); err != nil {
+	return h.withLock(false, func() error {
+		room, err := h.resolveRoomPrefixLocked(roomID)
+		if err != nil {
 			return err
 		}
-		delete(h.rooms, roomID)
-		delete(h.boards, roomID)
+		index, err := resolveParticipantPrefix(room, participantID)
+		if err != nil {
+			return err
+		}
+		if detachCompanion && len(room.Participants) <= 2 {
+			room.Participants = []Participant{}
+		} else {
+			room = room.clone()
+			room.Participants = slices.Delete(room.Participants, index, index+1)
+		}
+		if len(room.Participants) == 0 {
+			if err := h.saveWithout(room.ID); err != nil {
+				return err
+			}
+			delete(h.rooms, room.ID)
+			delete(h.boards, room.ID)
+			delete(h.boardInfo, room.ID)
+			return nil
+		}
+		if err := h.save(room); err != nil {
+			return err
+		}
+		h.rooms[room.ID] = room
 		return nil
+	})
+}
+
+func (h *Hub) resolveRoomPrefixLocked(idOrPrefix string) (Room, error) {
+	if room, ok := h.rooms[idOrPrefix]; ok {
+		return room, nil
 	}
-	if err := h.save(room); err != nil {
-		return err
+	if strings.TrimSpace(idOrPrefix) == "" {
+		return Room{}, ErrRoomNotFound
 	}
-	h.rooms[roomID] = room
-	return nil
+	var match Room
+	found := false
+	for id, room := range h.rooms {
+		if strings.HasPrefix(id, idOrPrefix) {
+			if found {
+				return Room{}, fmt.Errorf("%w: ambiguous room prefix %q", ErrInvalid, idOrPrefix)
+			}
+			match = room
+			found = true
+		}
+	}
+	if !found {
+		return Room{}, ErrRoomNotFound
+	}
+	return match, nil
+}
+
+func resolveParticipantPrefix(room Room, idOrPrefix string) (int, error) {
+	if idx := room.participantIndex(idOrPrefix); idx >= 0 {
+		return idx, nil
+	}
+	if strings.TrimSpace(idOrPrefix) == "" {
+		return -1, ErrParticipantNotFound
+	}
+	matched := -1
+	for i, p := range room.Participants {
+		if strings.HasPrefix(p.ID, idOrPrefix) {
+			if matched >= 0 {
+				return -1, fmt.Errorf("%w: ambiguous participant prefix %q", ErrInvalid, idOrPrefix)
+			}
+			matched = i
+		}
+	}
+	if matched < 0 {
+		return -1, ErrParticipantNotFound
+	}
+	return matched, nil
+}
+
+func (h *Hub) PruneRooms(workspace string, sessionExists func(provider, sessionID string) bool) ([]Room, error) {
+	if workspace != "" {
+		var err error
+		workspace, err = workspacePath(workspace)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var pruned []Room
+	err := h.withLock(false, func() error {
+		if len(h.rooms) == 0 {
+			return nil
+		}
+		rooms := h.roomsWith(Room{}, "")
+		kept := make([]Room, 0, len(rooms))
+		changed := false
+		for _, room := range rooms {
+			if workspace != "" && room.Workspace != workspace {
+				kept = append(kept, room)
+				continue
+			}
+			live := make([]Participant, 0, len(room.Participants))
+			for _, p := range room.Participants {
+				if sessionExists(p.Provider, p.SessionID) {
+					live = append(live, p)
+				}
+			}
+			if len(live) == 0 || (len(room.Participants) == 2 && len(live) < 2) {
+				pruned = append(pruned, room.clone())
+				changed = true
+				continue
+			}
+			if len(live) != len(room.Participants) {
+				room.Participants = live
+				changed = true
+			}
+			kept = append(kept, room)
+		}
+		if !changed {
+			return nil
+		}
+		if err := h.writeState(kept); err != nil {
+			return err
+		}
+		next := make(map[string]Room, len(kept))
+		for _, r := range kept {
+			next[r.ID] = r
+		}
+		h.rooms = next
+		for _, r := range pruned {
+			delete(h.boards, r.ID)
+			delete(h.boardInfo, r.ID)
+		}
+		return nil
+	})
+	return pruned, err
+}
+
+func (h *Hub) RecordNotice(roomID, participantID, turnID string, steps int) (bool, error) {
+	var shouldNotify bool
+	err := h.withLock(false, func() error {
+		room, exists := h.rooms[roomID]
+		if !exists {
+			return nil
+		}
+		index := room.participantIndex(participantID)
+		if index < 0 {
+			return nil
+		}
+		p := room.Participants[index]
+		if p.LastNoticeTurn != "" && turnID != "" {
+			if p.LastNoticeTurn == turnID {
+				return nil
+			}
+		} else if p.LastNoticeSteps > 0 && p.LastNoticeSteps == steps {
+			return nil
+		}
+		shouldNotify = true
+		if turnID != "" || steps > 0 {
+			room = room.clone()
+			room.Participants[index].LastNoticeTurn = turnID
+			room.Participants[index].LastNoticeSteps = steps
+			if err := h.save(room); err != nil {
+				return err
+			}
+			h.rooms[room.ID] = room
+		}
+		return nil
+	})
+	return shouldNotify, err
+}
+
+func (h *Hub) UpdateSyncState(roomID, participantID, transcriptPath string, size, modNano int64) error {
+	return h.withLock(false, func() error {
+		room, exists := h.rooms[roomID]
+		if !exists {
+			return nil
+		}
+		index := room.participantIndex(participantID)
+		if index < 0 {
+			return nil
+		}
+		p := room.Participants[index]
+		if p.TranscriptPath == transcriptPath && p.SyncedSize == size && p.SyncedModNano == modNano {
+			return nil
+		}
+		room = room.clone()
+		room.Participants[index].TranscriptPath = transcriptPath
+		room.Participants[index].SyncedSize = size
+		room.Participants[index].SyncedModNano = modNano
+		if err := h.save(room); err != nil {
+			return err
+		}
+		h.rooms[room.ID] = room
+		return nil
+	})
 }
 
 func (h *Hub) IngestEntry(roomID, participantID string, entry blackboard.Entry) error {
@@ -280,27 +538,30 @@ func (h *Hub) IngestEntry(roomID, participantID string, entry blackboard.Entry) 
 
 // IngestEntries commits the records collected together at a native turn boundary.
 func (h *Hub) IngestEntries(roomID, participantID string, entries []blackboard.Entry) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	room, exists := h.rooms[roomID]
-	if !exists {
-		return ErrRoomNotFound
-	}
-	index := room.participantIndex(participantID)
-	if index < 0 {
-		return ErrParticipantNotFound
-	}
-	board, err := h.board(room)
-	if err != nil {
-		return err
-	}
-	batch := slices.Clone(entries)
-	for i := range batch {
-		batch[i].ParticipantID = participantID
-		batch[i].Provider = room.Participants[index].Provider
-	}
-	return board.AppendBatch(batch, nil)
+	return h.withLock(true, func() error {
+		room, exists := h.rooms[roomID]
+		if !exists {
+			return ErrRoomNotFound
+		}
+		index := room.participantIndex(participantID)
+		if index < 0 {
+			return ErrParticipantNotFound
+		}
+		board, err := h.board(room)
+		if err != nil {
+			return err
+		}
+		batch := slices.Clone(entries)
+		for i := range batch {
+			batch[i].ParticipantID = participantID
+			batch[i].Provider = room.Participants[index].Provider
+		}
+		if err := board.AppendBatch(batch, nil); err != nil {
+			return err
+		}
+		h.refreshBoardInfo(room.ID)
+		return nil
+	})
 }
 
 func (h *Hub) Rooms(workspace string) []Room {
@@ -311,9 +572,11 @@ func (h *Hub) Rooms(workspace string) []Room {
 			return []Room{}
 		}
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	rooms := h.roomsWith(Room{}, "")
+	var rooms []Room
+	_ = h.withLock(false, func() error {
+		rooms = h.roomsWith(Room{}, "")
+		return nil
+	})
 	if workspace == "" {
 		return rooms
 	}
@@ -331,10 +594,14 @@ func (h *Hub) Resolve(workspace, provider, sessionID string) (Room, Participant,
 			return Room{}, Participant{}, false
 		}
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	room, p, ok := h.resolve(workspace, provider, sessionID)
-	return room.clone(), p, ok
+	var foundRoom Room
+	var found Participant
+	var ok bool
+	_ = h.withLock(false, func() error {
+		foundRoom, found, ok = h.resolve(workspace, provider, sessionID)
+		return nil
+	})
+	return foundRoom.clone(), found, ok
 }
 
 func (h *Hub) resolve(workspace, provider, sessionID string) (Room, Participant, bool) {
@@ -358,89 +625,96 @@ func (h *Hub) resolve(workspace, provider, sessionID string) (Room, Participant,
 }
 
 func (h *Hub) Status(roomID, participantID string) (Status, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	room := h.rooms[roomID]
-	index := room.participantIndex(participantID)
-	if index < 0 {
-		return Status{}, nil
-	}
-	board, err := h.board(room)
-	if err != nil {
-		return Status{}, err
-	}
-	p := room.Participants[index]
-	unread := make(map[string]int)
-	for _, peer := range room.Participants {
-		if peer.ID != p.ID {
-			unread[peer.ID] = 0
+	var status Status
+	err := h.withLock(false, func() error {
+		room := h.rooms[roomID]
+		index := room.participantIndex(participantID)
+		if index < 0 {
+			return nil
 		}
-	}
-	for _, entry := range board.EntriesAfter(p.ReadCursor) {
-		if entry.ParticipantID != p.ID {
-			unread[entry.ParticipantID]++
+		board, err := h.board(room)
+		if err != nil {
+			return err
 		}
-	}
-	room = room.clone()
-	return Status{Bound: true, Room: &room, Participant: &p, Unread: unread, Handoff: "idle"}, nil
+		p := room.Participants[index]
+		unread := make(map[string]int)
+		for _, peer := range room.Participants {
+			if peer.ID != p.ID {
+				unread[peer.ID] = 0
+			}
+		}
+		for _, entry := range board.EntriesAfter(p.ReadCursor) {
+			if entry.ParticipantID != p.ID {
+				unread[entry.ParticipantID]++
+			}
+		}
+		room = room.clone()
+		status = Status{Bound: true, Room: &room, Participant: &p, Unread: unread, Handoff: "idle"}
+		return nil
+	})
+	return status, err
 }
 
 func (h *Hub) Read(roomID, participantID string, opts ReadOptions) (ReadResult, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	room := h.rooms[roomID]
-	index := room.participantIndex(participantID)
-	if index < 0 {
-		return ReadResult{}, nil
-	}
-	if opts.Limit < 0 {
-		return ReadResult{}, fmt.Errorf("%w: negative limit", ErrInvalid)
-	}
-	board, err := h.board(room)
-	if err != nil {
-		return ReadResult{}, err
-	}
-	latest := board.LatestSeq()
-	p := room.Participants[index]
-	switch opts.Mode {
-	case "path":
-		return ReadResult{Bound: true, RoomID: room.ID, Path: board.Path(), LatestSeq: latest}, nil
-	case "full":
-		entries := board.Entries()
-		filtered := make([]blackboard.Entry, 0, len(entries))
-		for _, entry := range entries {
-			if opts.AfterSeq > 0 && entry.Seq <= opts.AfterSeq {
-				continue
-			}
-			if opts.BeforeSeq > 0 && entry.Seq >= opts.BeforeSeq {
-				continue
-			}
-			filtered = append(filtered, entry)
+	var res ReadResult
+	err := h.withLock(false, func() error {
+		room := h.rooms[roomID]
+		index := room.participantIndex(participantID)
+		if index < 0 {
+			return nil
 		}
-		hasMore := false
-		if opts.Limit > 0 && len(filtered) > opts.Limit {
-			hasMore = true
-			if opts.AfterSeq > 0 && opts.BeforeSeq == 0 {
-				filtered = filtered[:opts.Limit]
-			} else {
-				filtered = filtered[len(filtered)-opts.Limit:]
-			}
+		if opts.Limit < 0 {
+			return fmt.Errorf("%w: negative limit", ErrInvalid)
 		}
-		return ReadResult{
-			Bound:     true,
-			RoomID:    room.ID,
-			Entries:   filtered,
-			Cursor:    p.ReadCursor,
-			LatestSeq: latest,
-			HasMore:   hasMore,
-		}, nil
-	case "", "diff":
-		return h.diff(room, index, board.EntriesAfter(p.ReadCursor), latest, opts)
-	default:
-		return ReadResult{}, fmt.Errorf("%w: unknown read mode %q", ErrInvalid, opts.Mode)
-	}
+		board, err := h.board(room)
+		if err != nil {
+			return err
+		}
+		latest := board.LatestSeq()
+		p := room.Participants[index]
+		switch opts.Mode {
+		case "path":
+			res = ReadResult{Bound: true, RoomID: room.ID, Path: board.Path(), LatestSeq: latest}
+			return nil
+		case "full":
+			entries := board.Entries()
+			filtered := make([]blackboard.Entry, 0, len(entries))
+			for _, entry := range entries {
+				if opts.AfterSeq > 0 && entry.Seq <= opts.AfterSeq {
+					continue
+				}
+				if opts.BeforeSeq > 0 && entry.Seq >= opts.BeforeSeq {
+					continue
+				}
+				filtered = append(filtered, entry)
+			}
+			hasMore := false
+			if opts.Limit > 0 && len(filtered) > opts.Limit {
+				hasMore = true
+				if opts.AfterSeq > 0 && opts.BeforeSeq == 0 {
+					filtered = filtered[:opts.Limit]
+				} else {
+					filtered = filtered[len(filtered)-opts.Limit:]
+				}
+			}
+			res = ReadResult{
+				Bound:     true,
+				RoomID:    room.ID,
+				Entries:   filtered,
+				Cursor:    p.ReadCursor,
+				LatestSeq: latest,
+				HasMore:   hasMore,
+			}
+			return nil
+		case "", "diff":
+			var diffErr error
+			res, diffErr = h.diff(room, index, board.EntriesAfter(p.ReadCursor), latest, opts)
+			return diffErr
+		default:
+			return fmt.Errorf("%w: unknown read mode %q", ErrInvalid, opts.Mode)
+		}
+	})
+	return res, err
 }
 
 func (h *Hub) diff(room Room, index int, entries []blackboard.Entry, latest uint64, opts ReadOptions) (ReadResult, error) {
@@ -479,25 +753,35 @@ func (h *Hub) diff(room Room, index int, entries []blackboard.Entry, latest uint
 }
 
 func (h *Hub) Blackboard(roomID string) ([]blackboard.Entry, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if room, ok := h.rooms[roomID]; ok && len(room.Participants) > 0 {
-		board, err := h.board(room)
-		if err != nil {
-			return nil, err
+	var entries []blackboard.Entry
+	err := h.withLock(false, func() error {
+		if room, ok := h.rooms[roomID]; ok && len(room.Participants) > 0 {
+			board, err := h.board(room)
+			if err != nil {
+				return err
+			}
+			entries = board.Entries()
+			return nil
 		}
-		return board.Entries(), nil
-	}
-	entries, err := blackboard.Load(h.roomsDir, roomID)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, ErrRoomNotFound
-	}
+		loaded, err := blackboard.Load(h.roomsDir, roomID)
+		if errors.Is(err, os.ErrNotExist) {
+			return ErrRoomNotFound
+		}
+		entries = loaded
+		return err
+	})
 	return entries, err
 }
 
 func (h *Hub) board(room Room) (*blackboard.Store, error) {
+	jsonlPath := filepath.Join(h.roomsDir, room.ID+".jsonl")
 	if board := h.boards[room.ID]; board != nil {
-		return board, nil
+		info, err := os.Stat(jsonlPath)
+		cached := h.boardInfo[room.ID]
+		if err == nil && cached != nil && os.SameFile(cached, info) &&
+			info.Size() == cached.Size() && info.ModTime().Equal(cached.ModTime()) {
+			return board, nil
+		}
 	}
 	h.migrateLegacyRoom(room)
 	board, err := blackboard.Open(h.roomsDir, room.ID)
@@ -505,7 +789,16 @@ func (h *Hub) board(room Room) (*blackboard.Store, error) {
 		return nil, err
 	}
 	h.boards[room.ID] = board
+	h.refreshBoardInfo(room.ID)
 	return board, nil
+}
+
+func (h *Hub) refreshBoardInfo(roomID string) {
+	if info, err := os.Stat(filepath.Join(h.roomsDir, roomID+".jsonl")); err == nil {
+		h.boardInfo[roomID] = info
+	} else {
+		delete(h.boardInfo, roomID)
+	}
 }
 
 // migrateLegacyRoom copies a pre-AGENTBRIDGE_HOME workspace blackboard into
@@ -568,7 +861,11 @@ func (h *Hub) writeState(rooms []Room) error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), h.state)
+	if err := os.Rename(tmp.Name(), h.state); err != nil {
+		return err
+	}
+	h.stateInfo, _ = os.Stat(h.state)
+	return nil
 }
 
 func newID(prefix string) (string, error) {

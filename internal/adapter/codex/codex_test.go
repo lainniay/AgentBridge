@@ -481,3 +481,101 @@ func TestCleanCodexNoiseDeduplicateUsersAndNormalizeFiles(t *testing.T) {
 		t.Fatalf("turn 2 question = %q, want %q", entries[3].Content, wantQ)
 	}
 }
+
+func TestCodexHooksAndPullOnReadSync(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	ws := t.TempDir()
+	sessionsRoot := filepath.Join(home, "sessions", "2026", "11", "30")
+	if err := os.MkdirAll(sessionsRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rolloutPath := filepath.Join(sessionsRoot, "rollout-hook.jsonl")
+	a := New("")
+
+	// 1. UserPromptSubmit cleans &#x20; and skips standalone $agy control prompt.
+	user := a.HookUser(HookInput{
+		SessionID:      "sess-1",
+		TurnID:         "turn-1",
+		TranscriptPath: rolloutPath,
+		CWD:            ws,
+		HookEventName:  "UserPromptSubmit",
+		Prompt:         "xd&#x20;\n\n",
+	})
+	if user.NativeTurnID != "turn-1" || user.Content != "xd" {
+		t.Fatalf("HookUser = %+v", user)
+	}
+	if ctrl := a.HookUser(HookInput{SessionID: "sess-1", TurnID: "turn-ctrl", Prompt: "$agy latest"}); ctrl.NativeTurnID != "" {
+		t.Fatalf("expected control prompt skipped, got %+v", ctrl)
+	}
+
+	// 2. Stop fallback when transcript has not flushed yet uses LastAssistantMessage.
+	entries, err := a.HookEntries(HookInput{
+		SessionID:            "sess-1",
+		TurnID:               "turn-1",
+		TranscriptPath:       rolloutPath,
+		CWD:                  ws,
+		HookEventName:        "Stop",
+		Prompt:               "xd&#x20;",
+		LastAssistantMessage: "<proposed_plan>\n# Plan\n- step 1\n</proposed_plan>",
+	}, ws)
+	if err != nil || len(entries) != 2 || entries[1].Content != "<plan>\n# Plan\n- step 1\n</plan>" {
+		t.Fatalf("Stop fallback entries = %+v, err=%v", entries, err)
+	}
+
+	// 2b. Stop when transcript has user_message flushed but task_complete not yet flushed
+	// must NOT drop LastAssistantMessage.
+	partialLines := []string{
+		fmt.Sprintf(`{"timestamp":"2026-11-30T19:00:00Z","type":"session_meta","payload":{"id":"sess-1","cwd":%q}}`, ws),
+		`{"timestamp":"2026-11-30T19:01:00Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}`,
+		`{"timestamp":"2026-11-30T19:01:00Z","type":"event_msg","payload":{"type":"user_message","message":"xd"}}`,
+	}
+	if err := os.WriteFile(rolloutPath, []byte(strings.Join(partialLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	partial, err := a.HookEntries(HookInput{
+		SessionID:            "sess-1",
+		TurnID:               "turn-1",
+		TranscriptPath:       rolloutPath,
+		CWD:                  ws,
+		HookEventName:        "Stop",
+		LastAssistantMessage: "实时兜底回复",
+	}, ws)
+	if err != nil || len(partial) != 2 || partial[0].Content != "xd" || partial[1].Content != "实时兜底回复" {
+		t.Fatalf("partial-flush Stop entries = %+v, err=%v", partial, err)
+	}
+
+	// 3. Stop with flushed transcript captures files_touched and SyncTranscript skips unchanged stat.
+	rolloutLines := []string{
+		fmt.Sprintf(`{"timestamp":"2026-11-30T19:00:00Z","type":"session_meta","payload":{"id":"sess-1","cwd":%q}}`, ws),
+		`{"timestamp":"2026-11-30T19:01:00Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}`,
+		`{"timestamp":"2026-11-30T19:01:00Z","type":"event_msg","payload":{"type":"user_message","message":"xd"}}`,
+		`{"timestamp":"2026-11-30T19:01:01Z","type":"event_msg","payload":{"type":"patch_apply_end","turn_id":"turn-1","changes":{"main.go":{"type":"update"}}}}`,
+		`{"timestamp":"2026-11-30T19:01:02Z","type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"已完成修改"}]}}`,
+		`{"timestamp":"2026-11-30T19:01:03Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1"}}`,
+	}
+	if err := os.WriteFile(rolloutPath, []byte(strings.Join(rolloutLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	flushed, err := a.HookEntries(HookInput{
+		SessionID:      "sess-1",
+		TurnID:         "turn-1",
+		TranscriptPath: rolloutPath,
+		CWD:            ws,
+		HookEventName:  "Stop",
+	}, ws)
+	if err != nil || len(flushed) != 2 || !reflect.DeepEqual(flushed[1].FilesTouched, []string{"main.go"}) {
+		t.Fatalf("Stop transcript entries = %+v, err=%v", flushed, err)
+	}
+
+	// SyncTranscript returns entries first time, then changed=false on unchanged stat.
+	synced, resolved, size, modNano, changed, err := a.SyncTranscript("sess-1", "", ws, time.Time{}, 0, 0)
+	if err != nil || !changed || resolved != rolloutPath || len(synced) != 2 {
+		t.Fatalf("first SyncTranscript: len=%d changed=%v path=%s err=%v", len(synced), changed, resolved, err)
+	}
+	_, _, _, _, changed2, err := a.SyncTranscript("sess-1", resolved, ws, time.Time{}, size, modNano)
+	if err != nil || changed2 {
+		t.Fatalf("unchanged SyncTranscript should skip: changed=%v err=%v", changed2, err)
+	}
+}

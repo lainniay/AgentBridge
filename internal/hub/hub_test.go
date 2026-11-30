@@ -274,3 +274,80 @@ func assertAbsent(t *testing.T, path string) {
 		t.Fatalf("%s should be absent: %v", path, err)
 	}
 }
+
+func TestMultiInstanceSyncPrefixDetachNoticeAndPrune(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "ab-home")
+	ws := t.TempDir()
+	h1, err := Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, err := Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	room, err := h1.BindRoom(ws, []Binding{
+		{Provider: "antigravity", SessionID: "agy-1"},
+		{Provider: "codex", SessionID: "cdx-1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pAgy, pCdx := room.Participants[0], room.Participants[1]
+
+	// h2 should see the room created by h1, ingest an entry, and h1 should read it.
+	if err := h2.IngestEntry(room.ID, pCdx.ID, blackboard.Entry{Role: "assistant", NativeTurnID: "t1", Content: "from h2"}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := h1.Read(room.ID, pAgy.ID, ReadOptions{Mode: "diff"})
+	if err != nil || len(res.Entries) != 1 || res.Entries[0].Content != "from h2" {
+		t.Fatalf("cross-instance read = %+v, err=%v", res, err)
+	}
+
+	// Persistent notice deduplication across instances.
+	ok, err := h1.RecordNotice(room.ID, pCdx.ID, "turn-1", 0)
+	if err != nil || !ok {
+		t.Fatalf("first RecordNotice = %v, %v", ok, err)
+	}
+	ok, err = h2.RecordNotice(room.ID, pCdx.ID, "turn-1", 0)
+	if err != nil || ok {
+		t.Fatalf("duplicate RecordNotice across instances = %v, %v", ok, err)
+	}
+
+	// Prefix detach on second room, and PruneRooms scoped to ws must not touch otherWS.
+	otherWS := t.TempDir()
+	otherRoom, err := h1.BindRoom(otherWS, []Binding{
+		{Provider: "antigravity", SessionID: "agy-other"},
+		{Provider: "codex", SessionID: "cdx-other"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room2, err := h1.BindRoom(ws, []Binding{
+		{Provider: "antigravity", SessionID: "agy-dead"},
+		{Provider: "codex", SessionID: "cdx-dead"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pruned, err := h2.PruneRooms(ws, func(provider, sessionID string) bool {
+		return sessionID == "agy-1" || sessionID == "cdx-1"
+	})
+	if err != nil || len(pruned) != 1 || pruned[0].ID != room2.ID {
+		t.Fatalf("pruned = %+v, err=%v", pruned, err)
+	}
+	if gotOther := h2.Rooms(otherWS); len(gotOther) != 1 || gotOther[0].ID != otherRoom.ID {
+		t.Fatalf("scoped PruneRooms touched other workspace: %+v", gotOther)
+	}
+
+	if _, err := h1.DetachRoom(room.ID[:8]); err != nil {
+		t.Fatalf("DetachRoom by prefix failed: %v", err)
+	}
+	if _, err := h1.DetachRoom(otherRoom.ID[:8]); err != nil {
+		t.Fatalf("DetachRoom otherRoom failed: %v", err)
+	}
+	if rooms := h2.Rooms(""); len(rooms) != 0 {
+		t.Fatalf("expected all rooms detached, got %+v", rooms)
+	}
+}

@@ -2,25 +2,16 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
-	"net"
-	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/lainniay/AgentBridge/internal/adapter/antigravity"
-	"github.com/lainniay/AgentBridge/internal/adapter/codex"
-	"github.com/lainniay/AgentBridge/internal/api"
-	"github.com/lainniay/AgentBridge/internal/blackboard"
 	"github.com/lainniay/AgentBridge/internal/hub"
 )
 
@@ -29,9 +20,13 @@ func TestLinkLatestSkipsBoundSessionsAndBackfills(t *testing.T) {
 	if err != nil {
 		t.Skip("optional Antigravity workspace index client unavailable")
 	}
-	workspace, agyBase, codexRoot := t.TempDir(), t.TempDir(), t.TempDir()
+	workspace, agyBase, codexRoot, home := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
 	agyRoot := filepath.Join(agyBase, "brain")
-	h, err := hub.Open(t.TempDir())
+	t.Setenv("AGENTBRIDGE_HOME", home)
+	t.Setenv("AGENTBRIDGE_ANTIGRAVITY_ROOT", agyRoot)
+	t.Setenv("AGENTBRIDGE_CODEX_ROOT", codexRoot)
+
+	h, err := hub.Open(home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,17 +66,9 @@ func TestLinkLatestSkipsBoundSessionsAndBackfills(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	service := api.New(ctx, h, workspace, antigravity.New(agyRoot), codex.New(codexRoot))
-	server := httptest.NewServer(service.Handler("127.0.0.1"))
-	defer func() {
-		server.Close()
-		cancel()
-		service.Wait()
-	}()
 
 	var out bytes.Buffer
-	if err := control("link", []string{"--workspace", workspace, "--latest", "--backfill-turns", "1"}, &out, &out, server.URL); err != nil {
+	if err := control("link", []string{"--workspace", workspace, "--latest", "--backfill-turns", "1"}, &out, &out); err != nil {
 		t.Fatal(err)
 	}
 	var room hub.Room
@@ -102,169 +89,143 @@ func TestLinkLatestSkipsBoundSessionsAndBackfills(t *testing.T) {
 	if err != nil || len(entries) != 2 {
 		t.Fatalf("expected one backfilled entry from each peer: %+v (%v)", entries, err)
 	}
+
+	// Prefix unlink and prune work directly on local state.
+	out.Reset()
+	if err := control("unlink", []string{"--room", room.ID[:8]}, &out, &out); err != nil {
+		t.Fatalf("prefix unlink failed: %v", err)
+	}
+	if rooms := h.Rooms(""); len(rooms) != 1 {
+		t.Fatalf("expected 1 remaining room, got %+v", rooms)
+	}
+	out.Reset()
+	if err := control("prune", []string{"--workspace", workspace}, &out, &out); err != nil {
+		t.Fatalf("prune failed: %v", err)
+	}
 }
 
 func TestHookFailOpenAndFastPaths(t *testing.T) {
-	var requests atomic.Int64
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		requests.Add(1)
-		fmt.Fprint(w, "{}")
-	}))
-	defer server.Close()
-	cases := []struct{ event, stdin string }{
-		{"pre-tool-use", `{"conversationId":"conversation","toolCall":{"name":"read_file"}}`},
-		{"pre-tool-use", `{"conversationId":"conversation","toolCall":{"name":"call_mcp_tool","args":{"ServerName":"other","ToolName":"list_items","Arguments":{}}}}`},
-		{"pre-invocation", `{"conversationId":"conversation","invocationNum":2,"lastUserInput":"already sent"}`},
-		{"stop", `{"conversationId":"conversation","terminationReason":"USER_CANCELED"}`},
-		{"pre-invocation", `{"conversationId":`},
-		{"pre-invocation", `{"lastUserInput":"absent identity"}`},
+	home := filepath.Join(t.TempDir(), "ab-home")
+	t.Setenv("AGENTBRIDGE_HOME", home)
+	cases := []struct{ provider, event, stdin string }{
+		{"antigravity", "pre-tool-use", `{"conversationId":"conversation","toolCall":{"name":"read_file"}}`},
+		{"antigravity", "pre-tool-use", `{"conversationId":"conversation","toolCall":{"name":"call_mcp_tool","args":{"ServerName":"other","ToolName":"list_items","Arguments":{}}}}`},
+		{"antigravity", "pre-invocation", `{"conversationId":"conversation","invocationNum":2,"lastUserInput":"already sent"}`},
+		{"antigravity", "stop", `{"conversationId":"conversation","terminationReason":"USER_CANCELED"}`},
+		{"antigravity", "pre-invocation", `{"conversationId":`},
+		{"antigravity", "pre-invocation", `{"lastUserInput":"absent identity"}`},
+		{"codex", "user-prompt-submit", `{"session_id":"unknown","turn_id":"t1","prompt":"hi"}`},
+		{"codex", "stop", `{"session_id":"unknown","turn_id":"t1","stop_hook_active":true}`},
 	}
 	for _, tc := range cases {
 		var out bytes.Buffer
-		runHook(strings.NewReader(tc.stdin), &out, server.URL, tc.event)
+		runHook(strings.NewReader(tc.stdin), &out, tc.provider, tc.event, nil)
 		if out.String() != "{}\n" {
-			t.Fatalf("%s should fail open: %q", tc.event, &out)
+			t.Fatalf("%s/%s should fail open: %q", tc.provider, tc.event, &out)
 		}
 	}
-	if requests.Load() != 0 {
-		t.Fatal("local fast paths contacted the daemon")
-	}
-
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	endpoint := "http://" + listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
-	var out bytes.Buffer
-	start := time.Now()
-	runHook(strings.NewReader(`{"conversationId":"conversation"}`), &out, endpoint, "pre-invocation")
-	if out.String() != "{}\n" || time.Since(start) >= 300*time.Millisecond {
-		t.Fatalf("offline hook output %q after %s", &out, time.Since(start))
+	if _, err := os.Stat(home); !os.IsNotExist(err) {
+		t.Fatalf("unbound/fast-path hooks created state dir %s: %v", home, err)
 	}
 }
 
-func TestHookWithDaemon(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	h, err := hub.Open(t.TempDir())
+func TestDaemonlessDualHooksAndPullOnRead(t *testing.T) {
+	home := t.TempDir()
+	workspace := t.TempDir()
+	agyRoot := t.TempDir()
+	codexHome := t.TempDir()
+	codexSessions := filepath.Join(codexHome, "sessions", "2026", "11", "30")
+	if err := os.MkdirAll(codexSessions, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("AGENTBRIDGE_HOME", home)
+	t.Setenv("AGENTBRIDGE_ANTIGRAVITY_ROOT", agyRoot)
+	t.Setenv("AGENTBRIDGE_CODEX_ROOT", filepath.Join(codexHome, "sessions"))
+
+	h, err := hub.Open(home)
 	if err != nil {
 		t.Fatal(err)
 	}
-	workspace := t.TempDir()
-	root := t.TempDir()
-	agy := antigravity.New(root)
-	service := api.New(ctx, h, workspace, agy)
-	server := httptest.NewServer(service.Handler("127.0.0.1"))
-	defer func() {
-		server.Close()
-		cancel()
-		service.Wait()
-	}()
-
 	conversation := "11111111-1111-4111-8111-111111111111"
-	path := filepath.Join(root, conversation, ".system_generated", "logs", "transcript.jsonl")
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	agyPath := filepath.Join(agyRoot, conversation, ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(agyPath), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte(
+	if err := os.WriteFile(agyPath, []byte(
 		`{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-20T16:31:00Z","content":"Question"}`+"\n"+
 			`{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-20T16:31:01Z","thinking":"private","tool_calls":[{"name":"write_file","args":{"Path":"file.go","Content":"private"}}]}`+"\n"+
 			`{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-20T16:31:02Z","thinking":"private","content":"Answer"}`+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	hook := func(event, fields string) string {
-		t.Helper()
-		var out bytes.Buffer
-		in := fmt.Sprintf(`{"conversationId":%q,"cwd":%q,"transcriptPath":%q,%s}`, conversation, workspace, path, fields)
-		runHook(strings.NewReader(in), &out, server.URL, event)
-		return strings.TrimSpace(out.String())
-	}
-	fields := `"lastUserInput":"Question","initialNumSteps":5,"invocationNum":0`
-	if got := hook("pre-invocation", fields); got != "{}" {
-		t.Fatalf("unbound result %s", got)
-	}
-	if _, err := os.Stat(filepath.Join(workspace, ".agent")); !os.IsNotExist(err) {
-		t.Fatalf("unbound hook wrote to workspace: %v", err)
-	}
+	codexSession := "01a22c21-9a3c-7562-8c25-fba9126dd118"
+	codexPath := filepath.Join(codexSessions, "rollout-codex.jsonl")
+
 	room, err := h.BindRoom(workspace, []hub.Binding{
 		{Provider: "antigravity", SessionID: conversation},
-		{Provider: "codex", SessionID: "peer"},
+		{Provider: "codex", SessionID: codexSession},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := h.IngestEntry(room.ID, room.Participants[1].ID, blackboard.Entry{Role: "assistant", NativeTurnID: "peer-turn", Content: "peer message"}); err != nil {
-		t.Fatal(err)
+
+	agyHook := func(event, fields string) string {
+		t.Helper()
+		var out bytes.Buffer
+		in := fmt.Sprintf(`{"conversationId":%q,"cwd":%q,"transcriptPath":%q,%s}`, conversation, workspace, agyPath, fields)
+		runHook(strings.NewReader(in), &out, "antigravity", event, []string{"--home", home, "--codex-home", codexHome})
+		return strings.TrimSpace(out.String())
 	}
-	if got := hook("pre-tool-use", `"toolCall":{"name":"mcp__agentbridge__bridge_read","args":{"peek":true}}`); got != fmt.Sprintf(`{"decision":"allow","overwrite":{"_conversation_id":%q}}`, conversation) {
+	codexHook := func(event, fields string) string {
+		t.Helper()
+		var out bytes.Buffer
+		in := fmt.Sprintf(`{"session_id":%q,"cwd":%q,"transcript_path":%q,%s}`, codexSession, workspace, codexPath, fields)
+		runHook(strings.NewReader(in), &out, "codex", event, []string{"--home", home, "--codex-home", codexHome})
+		return strings.TrimSpace(out.String())
+	}
+
+	if got := agyHook("pre-tool-use", `"toolCall":{"name":"mcp__agentbridge__bridge_read","args":{"peek":true}}`); got != fmt.Sprintf(`{"decision":"allow","overwrite":{"_conversation_id":%q}}`, conversation) {
 		t.Fatalf("overwrite response %s", got)
 	}
-	got := hook("pre-invocation", fields)
-	if !strings.Contains(got, `"injectSteps":[{"systemMessage":{"systemMessage":`) || !strings.Contains(got, "bridge_read") || strings.Contains(got, "peer message") {
-		t.Fatalf("unread notice: %s", got)
+	if got := agyHook("stop", `"terminationReason":"NO_TOOL_CALL","lastUserInput":"Question"`); got != "{}" {
+		t.Fatalf("agy stop result: %s", got)
 	}
-	for _, invocation := range []string{"0", "1", "2"} {
-		if got := hook("pre-invocation", `"lastUserInput":"Question","initialNumSteps":5,"invocationNum":`+invocation); got != "{}" {
-			t.Fatalf("invocation %s repeated the unread notice: %s", invocation, got)
-		}
+
+	// Codex UserPromptSubmit should see unread Antigravity message via additionalContext.
+	gotCodex := codexHook("user-prompt-submit", `"turn_id":"t-1","prompt":"xd&#x20;"`)
+	if !strings.Contains(gotCodex, `"additionalContext"`) || !strings.Contains(gotCodex, "bridge_read") {
+		t.Fatalf("codex unread notice: %s", gotCodex)
 	}
-	if got := hook("stop", `"terminationReason":"ERROR","lastUserInput":"Question"`); got != "{}" {
-		t.Fatalf("abnormal Stop: %s", got)
+	// Repeat UserPromptSubmit on same turn_id must not duplicate the notice.
+	if repeat := codexHook("user-prompt-submit", `"turn_id":"t-1","prompt":"xd&#x20;"`); repeat != "{}" {
+		t.Fatalf("repeated codex unread notice: %s", repeat)
 	}
-	check := func(count int) []blackboard.Entry {
-		t.Helper()
-		entries, err := h.Blackboard(room.ID)
-		if err != nil || len(entries) != count {
-			t.Fatalf("blackboard: %+v, %v; want %d entries", entries, err, count)
-		}
-		return entries
+	// Codex Stop persists assistant response via LastAssistantMessage fallback.
+	if got := codexHook("stop", `"turn_id":"t-1","prompt":"xd&#x20;","last_assistant_message":"Codex reply"`); got != "{}" {
+		t.Fatalf("codex stop: %s", got)
 	}
-	check(2)
-	for i := 0; i < 2; i++ {
-		if got := hook("stop", `"terminationReason":"NO_TOOL_CALL","lastUserInput":"Question"`); got != "{}" {
-			t.Fatalf("Stop result: %s", got)
-		}
+
+	// Antigravity PreInvocation sees unread Codex reply.
+	if got := agyHook("pre-invocation", `"lastUserInput":"Next question","initialNumSteps":8,"invocationNum":1`); !strings.Contains(got, "bridge_read") {
+		t.Fatalf("agy unread notice: %s", got)
 	}
-	entries := check(3)
-	if entries[1].Role != "user" || entries[1].Content != "Question" || entries[2].Content != "Answer" ||
-		entries[1].NativeTurnID != entries[2].NativeTurnID || len(entries[2].FilesTouched) != 1 || entries[2].FilesTouched[0] != "file.go" {
-		t.Fatalf("collected turn: %+v", entries)
+
+	entries, err := h.Blackboard(room.ID)
+	if err != nil || len(entries) != 5 {
+		t.Fatalf("expected 5 entries (agy user+assistant, codex user+assistant, agy next user), got %d: %+v (%v)", len(entries), entries, err)
 	}
-	if got := hook("pre-invocation", `"lastUserInput":"Next question","initialNumSteps":8,"invocationNum":1`); !strings.Contains(got, "bridge_read") {
-		t.Fatalf("next turn should be eligible for an unread notice: %s", got)
-	}
-	check(4)
-	if err := h.DetachParticipant(room.ID, room.Participants[0].ID); err != nil {
-		t.Fatal(err)
-	}
-	if got := hook("pre-tool-use", `"toolCall":{"name":"bridge_read"}`); got != "{}" {
-		t.Fatalf("detached hook result %s", got)
-	}
-	check(4)
 }
 
-func TestStdioProxy(t *testing.T) {
-	h, err := hub.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	service := api.New(ctx, h, t.TempDir(), antigravity.New(t.TempDir()))
-	server := httptest.NewServer(service.Handler("127.0.0.1"))
-	defer func() {
-		server.Close()
-		cancel()
-		service.Wait()
-	}()
+func TestStdioInProcess(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("AGENTBRIDGE_HOME", home)
 	input := strings.Join([]string{
 		`{"jsonrpc":"2.0","method":"initialize","id":1,"params":{"protocolVersion":"2025-03-26"}}`,
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
 		`{"jsonrpc":"2.0","method":"tools/list","id":2}`,
 	}, "\n")
 	var out, stderr bytes.Buffer
-	if err := stdio(nil, strings.NewReader(input), &out, &stderr, server.URL); err != nil {
+	if err := stdio([]string{"--home", home}, strings.NewReader(input), &out, &stderr); err != nil {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
