@@ -59,8 +59,13 @@ type turn struct {
 	artifacts           []turnArtifact
 	questions           []adapter.QuestionPrompt
 	hasPlannerAfterUser bool
+	bridgeManage        bool
 	lastTS              time.Time
 	lastIndex           *int
+}
+
+func (t *turn) isBridgeManageOnly() bool {
+	return t.bridgeManage && len(t.files) == 0 && len(t.artifacts) == 0 && len(t.questions) == 0
 }
 
 func unwrapUserContent(content string) string {
@@ -266,6 +271,22 @@ func (t *turn) recordArtifact(kind, path, content string) {
 }
 
 func (t *turn) noteToolCall(name string, raw json.RawMessage) {
+	if adapter.IsBridgeManageTool(name) {
+		t.bridgeManage = true
+		return
+	}
+	if strings.EqualFold(name, "call_mcp_tool") {
+		if args, ok := unwrapToolArgs(raw); ok {
+			for key, value := range args {
+				if strings.ToLower(strings.ReplaceAll(key, "_", "")) == "toolname" &&
+					adapter.IsBridgeManageTool(decodeArgString(value)) {
+					t.bridgeManage = true
+					return
+				}
+			}
+		}
+		return
+	}
 	if strings.EqualFold(name, "ask_question") {
 		t.noteAskQuestion(raw)
 		return

@@ -52,14 +52,15 @@ func TestNativeRolloutDiscoveryAndSanitization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantText := []string{"Update the sample.", "The sample was updated.", "Do another pass.", "Check the result.", "The result is correct."}
-	wantID := []string{"turn-one", "turn-one", "turn-aborted", "turn-three", "turn-three"}
-	wantRole := []string{"user", "assistant", "user", "user", "assistant"}
+	wantText := []string{"Update the sample.", "The sample was updated.", "Do another pass.", "An answer from a canceled turn.", "Check the result.", "The result is correct."}
+	wantID := []string{"turn-one", "turn-one", "turn-aborted", "turn-aborted", "turn-three", "turn-three"}
+	wantRole := []string{"user", "assistant", "user", "assistant", "user", "assistant"}
 	if len(entries) != len(wantText) {
 		t.Fatalf("entries %+v", entries)
 	}
 	for i, entry := range entries {
-		if entry.Content != wantText[i] || entry.Role != wantRole[i] || entry.NativeTurnID != wantID[i] || entry.TS.IsZero() {
+		wantAborted := i == 3
+		if entry.Content != wantText[i] || entry.Role != wantRole[i] || entry.NativeTurnID != wantID[i] || entry.TS.IsZero() || entry.Aborted != wantAborted {
 			t.Fatalf("unexpected entry %d: %+v", i, entry)
 		}
 	}
@@ -67,7 +68,7 @@ func TestNativeRolloutDiscoveryAndSanitization(t *testing.T) {
 		t.Fatalf("file changes %v, want %v", entries[1].FilesTouched, want)
 	}
 	last, err := a.ReadHistory("sample-thread", 1)
-	if err != nil || !reflect.DeepEqual(last, entries[3:]) {
+	if err != nil || !reflect.DeepEqual(last, entries[4:]) {
 		t.Fatalf("late join last turn %+v, error %v", last, err)
 	}
 }
@@ -137,7 +138,7 @@ func TestWatchSinceReplaysPostBindAndTailsCompleteLines(t *testing.T) {
 	}
 	expect("user", "Resumed input.")
 	history, err := a.ReadHistory("sample-thread", 0)
-	if err != nil || len(history) != 9 || history[len(history)-1].Content != "Resumed input." {
+	if err != nil || len(history) != 10 || history[len(history)-1].Content != "Resumed input." {
 		t.Fatalf("merged history %+v, error %v", history, err)
 	}
 	cancel()
@@ -237,7 +238,7 @@ func TestWatchRejectsAnotherSessionReplacingCachedPath(t *testing.T) {
 			return nil
 		})
 	}()
-	for range 5 {
+	for range 6 {
 		select {
 		case <-entries:
 		case err := <-stopped:
@@ -577,5 +578,82 @@ func TestCodexHooksAndPullOnReadSync(t *testing.T) {
 	_, _, _, _, changed2, err := a.SyncTranscript("sess-1", resolved, ws, time.Time{}, size, modNano)
 	if err != nil || changed2 {
 		t.Fatalf("unchanged SyncTranscript should skip: changed=%v err=%v", changed2, err)
+	}
+}
+
+func TestAbortedTurnCommentaryFallbackAndEmptyAbort(t *testing.T) {
+	root := t.TempDir()
+	ws := t.TempDir()
+	rolloutPath := filepath.Join(root, "aborted.jsonl")
+	lines := []string{
+		fmt.Sprintf(`{"timestamp":"2026-12-20T10:00:00Z","type":"session_meta","payload":{"id":"abort-sess","cwd":%q}}`, ws),
+		// Turn 1: commentary then interrupted -> should capture commentary with Aborted=true.
+		`{"timestamp":"2026-12-20T10:01:00Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t-commentary"}}`,
+		`{"timestamp":"2026-12-20T10:01:00Z","type":"event_msg","payload":{"type":"user_message","message":"用 RSI 训练基座"}}`,
+		`{"timestamp":"2026-12-20T10:01:01Z","type":"event_msg","payload":{"type":"agent_message","phase":"commentary","message":"我打算先写一个自动调度实验框架"}}`,
+		`{"timestamp":"2026-12-20T10:01:02Z","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"t-commentary","reason":"interrupted"}}`,
+		// Turn 2: aborted before any assistant text -> only user entry, no empty assistant.
+		`{"timestamp":"2026-12-20T10:02:00Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t-empty"}}`,
+		`{"timestamp":"2026-12-20T10:02:00Z","type":"event_msg","payload":{"type":"user_message","message":"半句话"}}`,
+		`{"timestamp":"2026-12-20T10:02:01Z","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"t-empty","reason":"interrupted"}}`,
+	}
+	if err := os.WriteFile(rolloutPath, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := New(root)
+	entries, err := a.ReadHistory("abort-sess", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("got %d entries, want 3: %+v", len(entries), entries)
+	}
+	if entries[1].Role != "assistant" || !entries[1].Aborted || entries[1].Content != "我打算先写一个自动调度实验框架" {
+		t.Fatalf("unexpected aborted commentary entry: %+v", entries[1])
+	}
+	if entries[2].Role != "user" || entries[2].Content != "半句话" {
+		t.Fatalf("unexpected third entry: %+v", entries[2])
+	}
+}
+
+func TestFilterBridgeManageHandshakeTurn(t *testing.T) {
+	root := t.TempDir()
+	ws := t.TempDir()
+	rolloutPath := filepath.Join(root, "bind.jsonl")
+	lines := []string{
+		fmt.Sprintf(`{"timestamp":"2026-12-20T11:00:00Z","type":"session_meta","payload":{"id":"bind-sess","cwd":%q}}`, ws),
+		// Pure bind handshake turn ("1" -> bridge_manage -> "已绑定...") must be filtered.
+		`{"timestamp":"2026-12-20T11:01:00Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t-bind"}}`,
+		`{"timestamp":"2026-12-20T11:01:00Z","type":"event_msg","payload":{"type":"user_message","message":"1"}}`,
+		`{"timestamp":"2026-12-20T11:01:01Z","type":"response_item","payload":{"type":"function_call","name":"mcp__agentbridge__bridge_manage","arguments":"{\"action\":\"bind\",\"target_session_id\":\"agy-1\"}"}}`,
+		`{"timestamp":"2026-12-20T11:01:02Z","type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"已绑定 Antigravity 会话。"}]}}`,
+		`{"timestamp":"2026-12-20T11:01:03Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t-bind"}}`,
+		// Substantive turn must be kept.
+		`{"timestamp":"2026-12-20T11:02:00Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t-real"}}`,
+		`{"timestamp":"2026-12-20T11:02:00Z","type":"event_msg","payload":{"type":"user_message","message":"开始分析"}}`,
+		`{"timestamp":"2026-12-20T11:02:01Z","type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"分析结果如下。"}]}}`,
+		`{"timestamp":"2026-12-20T11:02:02Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t-real"}}`,
+	}
+	if err := os.WriteFile(rolloutPath, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := New(root)
+	entries, err := a.ReadHistory("bind-sess", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 || entries[0].NativeTurnID != "t-real" || entries[1].NativeTurnID != "t-real" {
+		t.Fatalf("expected only t-real entries, got: %+v", entries)
+	}
+	hookOut, err := a.HookEntries(HookInput{
+		SessionID:            "bind-sess",
+		TurnID:               "t-bind",
+		TranscriptPath:       rolloutPath,
+		CWD:                  ws,
+		Prompt:               "1",
+		LastAssistantMessage: "已绑定 Antigravity 会话。",
+	}, ws)
+	if err != nil || len(hookOut) != 0 {
+		t.Fatalf("HookEntries should skip pure bridge_manage turn, got %+v, err=%v", hookOut, err)
 	}
 }

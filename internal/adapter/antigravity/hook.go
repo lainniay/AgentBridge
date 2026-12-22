@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"io"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -54,12 +53,7 @@ func (input HookInput) MatchesWorkspace(workspace string) bool {
 	if input.CWD == "" {
 		return true
 	}
-	cwd, err := filepath.EvalSymlinks(input.CWD)
-	if err != nil {
-		cwd = input.CWD
-	}
-	rel, err := filepath.Rel(workspace, cwd)
-	return err == nil && filepath.IsLocal(rel)
+	return adapter.PathWithinWorkspace(input.CWD, workspace)
 }
 
 func (a *Adapter) hookPath(input HookInput) (string, error) {
@@ -141,7 +135,7 @@ func (a *Adapter) HookEntries(input HookInput) ([]blackboard.Entry, error) {
 		// previous turn merely because it is still at the end of the file.
 		return nil, nil
 	}
-	if adapter.IsBridgeControlPrompt(current.user.Content) {
+	if adapter.IsBridgeControlPrompt(current.user.Content) || current.isBridgeManageOnly() {
 		return nil, nil
 	}
 	workspace := input.CWD

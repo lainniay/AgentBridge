@@ -89,3 +89,46 @@ func TestFormatQuestionBlock(t *testing.T) {
 		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
+
+func TestIsBridgeManageTool(t *testing.T) {
+	for _, yes := range []string{"bridge_manage", "mcp__agentbridge__bridge_manage", "agentbridge:bridge_manage", "srv.bridge_manage"} {
+		if !IsBridgeManageTool(yes) {
+			t.Fatalf("%q should match bridge_manage", yes)
+		}
+	}
+	for _, no := range []string{"", "bridge_read", "mybridge_manage", "bridge_manage_extra"} {
+		if IsBridgeManageTool(no) {
+			t.Fatalf("%q should not match bridge_manage", no)
+		}
+	}
+}
+
+func TestSymlinkCanonicalAndTouchedFiles(t *testing.T) {
+	base := t.TempDir()
+	realWS := filepath.Join(base, "real-ws")
+	if err := os.MkdirAll(filepath.Join(realWS, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linkWS := filepath.Join(base, "link-ws")
+	if err := os.Symlink(realWS, linkWS); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	if !SameWorkspace(realWS, linkWS) {
+		t.Fatal("real and symlink workspace should match")
+	}
+	if !PathWithinWorkspace(filepath.Join(realWS, "sub"), linkWS) {
+		t.Fatal("real subdir should be within symlinked workspace")
+	}
+	if !PathWithinWorkspace(filepath.Join(linkWS, "sub", "future-dir"), realWS) {
+		t.Fatal("non-existent subdir under symlinked workspace should be within real workspace")
+	}
+
+	// Deleted or not-yet-created files under a symlinked workspace still normalize cleanly.
+	deleted := filepath.Join(linkWS, "new-dir", "deleted.go")
+	got := NormalizeTouchedFiles(realWS, []string{deleted, filepath.Join(realWS, "sub", "kept.go")})
+	want := []string{"new-dir/deleted.go", "sub/kept.go"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("NormalizeTouchedFiles = %v, want %v", got, want)
+	}
+}

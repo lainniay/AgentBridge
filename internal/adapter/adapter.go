@@ -58,6 +58,26 @@ func SameWorkspace(a, b string) bool {
 	return normalizedPath(a) == normalizedPath(b)
 }
 
+// CanonicalPath resolves path to an absolute, symlink-resolved path. When the
+// leaf does not exist on disk (e.g. a deleted or not-yet-created file inside a
+// symlinked workspace), the deepest existing ancestor is resolved instead.
+func CanonicalPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	return normalizedPath(path)
+}
+
+// PathWithinWorkspace reports whether target equals workspace or lies beneath
+// it after symlink normalization on both paths.
+func PathWithinWorkspace(target, workspace string) bool {
+	if target == "" || workspace == "" {
+		return false
+	}
+	rel, err := filepath.Rel(normalizedPath(workspace), normalizedPath(target))
+	return err == nil && filepath.IsLocal(rel)
+}
+
 func normalizedPath(path string) string {
 	absolute, err := filepath.Abs(path)
 	if err != nil {
@@ -66,5 +86,22 @@ func normalizedPath(path string) string {
 	if resolved, err := filepath.EvalSymlinks(absolute); err == nil {
 		return resolved
 	}
-	return absolute
+	cur := absolute
+	var suffix []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return absolute
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(suffix)+1)
+			parts = append(parts, resolved)
+			for i := len(suffix) - 1; i >= 0; i-- {
+				parts = append(parts, suffix[i])
+			}
+			return filepath.Join(parts...)
+		}
+	}
 }

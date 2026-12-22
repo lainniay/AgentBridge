@@ -9,13 +9,17 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lainniay/AgentBridge/internal/blackboard"
 	"github.com/lainniay/AgentBridge/internal/hub"
 )
 
 const ProtocolVersion = "2025-11-25"
+const DefaultReadMaxChars = 24000
+const indexPreviewRunes = 120
 const requestIDPattern = `^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`
 
 var requestID = regexp.MustCompile(requestIDPattern)
@@ -236,13 +240,14 @@ func (s Server) tools() []map[string]any {
 		},
 		{
 			"name":        "bridge_read",
-			"description": "Read shared blackboard messages. Default mode='diff' returns unread peer messages and advances your read cursor. Use mode='full' with limit/after_seq/before_seq to browse history, or mode='path' for the Markdown file path.",
+			"description": "Read shared blackboard messages. Default mode='diff' returns unread peer messages and advances your read cursor. Use mode='index' for a compact table of contents, mode='full' with limit/after_seq/before_seq to browse history, or mode='path' for the Markdown file path.",
 			"inputSchema": schema(map[string]any{
-				"mode":       map[string]any{"type": "string", "enum": []string{"diff", "full", "path"}, "default": "diff", "description": "diff (default: unread peer messages), full (room history), or path (Markdown file path)"},
+				"mode":       map[string]any{"type": "string", "enum": []string{"diff", "full", "index", "path"}, "default": "diff", "description": "diff (default: unread peer messages), full (room history), index (compact metadata & preview), or path (Markdown file path)"},
 				"limit":      map[string]any{"type": "integer", "minimum": 1, "description": "Maximum number of entries to return"},
+				"max_chars":  map[string]any{"type": "integer", "minimum": 1, "description": "Character budget for diff/full responses (default 24000; always returns at least one entry)"},
 				"peek":       map[string]any{"type": "boolean", "default": false, "description": "When true in diff mode, do not advance your read cursor"},
-				"after_seq":  map[string]any{"type": "integer", "minimum": 1, "description": "In full mode, return entries with seq > after_seq"},
-				"before_seq": map[string]any{"type": "integer", "minimum": 1, "description": "In full mode, return entries with seq < before_seq"},
+				"after_seq":  map[string]any{"type": "integer", "minimum": 1, "description": "In full/index mode, return entries with seq > after_seq"},
+				"before_seq": map[string]any{"type": "integer", "minimum": 1, "description": "In full/index mode, return entries with seq < before_seq"},
 			}),
 		},
 	}
@@ -286,6 +291,7 @@ type readEntry struct {
 	Content      string              `json:"content"`
 	FilesTouched []string            `json:"files_touched,omitempty"`
 	Handoff      *blackboard.Handoff `json:"handoff,omitempty"`
+	Aborted      bool                `json:"aborted,omitempty"`
 }
 
 func compactEntries(entries []blackboard.Entry) []readEntry {
@@ -299,9 +305,47 @@ func compactEntries(entries []blackboard.Entry) []readEntry {
 			Content:      e.Content,
 			FilesTouched: e.FilesTouched,
 			Handoff:      e.Handoff,
+			Aborted:      e.Aborted,
 		}
 	}
 	return out
+}
+
+type indexEntry struct {
+	Seq          uint64    `json:"seq"`
+	TS           time.Time `json:"ts"`
+	Provider     string    `json:"provider"`
+	Role         string    `json:"role"`
+	Chars        int       `json:"chars"`
+	Preview      string    `json:"preview"`
+	FilesTouched []string  `json:"files_touched,omitempty"`
+	Aborted      bool      `json:"aborted,omitempty"`
+}
+
+func compactIndexEntries(entries []blackboard.Entry) []indexEntry {
+	out := make([]indexEntry, len(entries))
+	for i, e := range entries {
+		out[i] = indexEntry{
+			Seq:          e.Seq,
+			TS:           e.TS,
+			Provider:     e.Provider,
+			Role:         e.Role,
+			Chars:        utf8.RuneCountInString(e.Content),
+			Preview:      previewText(e.Content, indexPreviewRunes),
+			FilesTouched: e.FilesTouched,
+			Aborted:      e.Aborted,
+		}
+	}
+	return out
+}
+
+func previewText(content string, maxRunes int) string {
+	collapsed := strings.Join(strings.Fields(content), " ")
+	runes := []rune(collapsed)
+	if len(runes) <= maxRunes {
+		return collapsed
+	}
+	return string(runes[:maxRunes]) + "..."
 }
 
 func (s Server) call(ctx context.Context, meta CallContext, raw json.RawMessage) (any, *rpcError) {
@@ -329,6 +373,7 @@ func (s Server) call(ctx context.Context, meta CallContext, raw json.RawMessage)
 		ThreadID       string `json:"_thread_id"`
 		Mode           string `json:"mode"`
 		Limit          *int   `json:"limit"`
+		MaxChars       *int   `json:"max_chars"`
 		Peek           bool   `json:"peek"`
 		AfterSeq       *int64 `json:"after_seq"`
 		BeforeSeq      *int64 `json:"before_seq"`
@@ -344,6 +389,14 @@ func (s Server) call(ctx context.Context, meta CallContext, raw json.RawMessage)
 			}
 			opts.Limit = *args.Limit
 		}
+		if args.MaxChars != nil {
+			if *args.MaxChars < 1 {
+				return nil, &rpcError{-32602, "max_chars must be positive"}
+			}
+			opts.MaxChars = *args.MaxChars
+		} else if args.Mode == "" || args.Mode == "diff" || args.Mode == "full" {
+			opts.MaxChars = DefaultReadMaxChars
+		}
 		if args.AfterSeq != nil {
 			if *args.AfterSeq < 1 {
 				return nil, &rpcError{-32602, "after_seq must be positive"}
@@ -357,7 +410,7 @@ func (s Server) call(ctx context.Context, meta CallContext, raw json.RawMessage)
 			opts.BeforeSeq = uint64(*args.BeforeSeq)
 		}
 		switch args.Mode {
-		case "", "diff", "full", "path":
+		case "", "diff", "full", "index", "path":
 		default:
 			return nil, &rpcError{-32602, "Invalid read mode"}
 		}
@@ -398,6 +451,16 @@ func (s Server) call(ctx context.Context, meta CallContext, raw json.RawMessage)
 			"room_id":    result.RoomID,
 			"path":       result.Path,
 			"latest_seq": result.LatestSeq,
+		}, nil), nil
+	}
+	if opts.Mode == "index" {
+		return toolResult(map[string]any{
+			"bound":      true,
+			"room_id":    result.RoomID,
+			"cursor":     result.Cursor,
+			"latest_seq": result.LatestSeq,
+			"has_more":   result.HasMore,
+			"entries":    compactIndexEntries(result.Entries),
 		}, nil), nil
 	}
 	return toolResult(map[string]any{

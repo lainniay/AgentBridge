@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lainniay/AgentBridge/internal/blackboard"
 )
@@ -73,6 +74,7 @@ type Status struct {
 type ReadOptions struct {
 	Mode      string `json:"mode"`
 	Limit     int    `json:"limit"`
+	MaxChars  int    `json:"max_chars"`
 	Peek      bool   `json:"peek"`
 	AfterSeq  uint64 `json:"after_seq"`
 	BeforeSeq uint64 `json:"before_seq"`
@@ -666,6 +668,9 @@ func (h *Hub) Read(roomID, participantID string, opts ReadOptions) (ReadResult, 
 		if opts.Limit < 0 {
 			return fmt.Errorf("%w: negative limit", ErrInvalid)
 		}
+		if opts.MaxChars < 0 {
+			return fmt.Errorf("%w: negative max_chars", ErrInvalid)
+		}
 		board, err := h.board(room)
 		if err != nil {
 			return err
@@ -676,7 +681,7 @@ func (h *Hub) Read(roomID, participantID string, opts ReadOptions) (ReadResult, 
 		case "path":
 			res = ReadResult{Bound: true, RoomID: room.ID, Path: board.Path(), LatestSeq: latest}
 			return nil
-		case "full":
+		case "full", "index":
 			entries := board.Entries()
 			filtered := make([]blackboard.Entry, 0, len(entries))
 			for _, entry := range entries {
@@ -688,13 +693,43 @@ func (h *Hub) Read(roomID, participantID string, opts ReadOptions) (ReadResult, 
 				}
 				filtered = append(filtered, entry)
 			}
+			forward := opts.AfterSeq > 0 && opts.BeforeSeq == 0
 			hasMore := false
 			if opts.Limit > 0 && len(filtered) > opts.Limit {
 				hasMore = true
-				if opts.AfterSeq > 0 && opts.BeforeSeq == 0 {
+				if forward {
 					filtered = filtered[:opts.Limit]
 				} else {
 					filtered = filtered[len(filtered)-opts.Limit:]
+				}
+			}
+			if opts.Mode == "full" && opts.MaxChars > 0 && len(filtered) > 1 {
+				if forward {
+					total := 0
+					end := 0
+					for i, entry := range filtered {
+						n := utf8.RuneCountInString(entry.Content)
+						if i > 0 && total+n > opts.MaxChars {
+							hasMore = true
+							break
+						}
+						total += n
+						end = i + 1
+					}
+					filtered = filtered[:end]
+				} else {
+					total := 0
+					start := len(filtered)
+					for i := len(filtered) - 1; i >= 0; i-- {
+						n := utf8.RuneCountInString(filtered[i].Content)
+						if start < len(filtered) && total+n > opts.MaxChars {
+							hasMore = true
+							break
+						}
+						total += n
+						start = i
+					}
+					filtered = filtered[start:]
 				}
 			}
 			res = ReadResult{
@@ -722,13 +757,20 @@ func (h *Hub) diff(room Room, index int, entries []blackboard.Entry, latest uint
 	cursor := p.ReadCursor
 	diff := make([]blackboard.Entry, 0)
 	hasMore := false
+	totalChars := 0
 	for _, entry := range entries {
 		if entry.ParticipantID != p.ID {
 			if opts.Limit > 0 && len(diff) == opts.Limit {
 				hasMore = true
 				break
 			}
+			n := utf8.RuneCountInString(entry.Content)
+			if opts.MaxChars > 0 && len(diff) > 0 && totalChars+n > opts.MaxChars {
+				hasMore = true
+				break
+			}
 			diff = append(diff, entry)
+			totalChars += n
 		}
 		cursor = entry.Seq
 	}
@@ -884,7 +926,24 @@ func workspacePath(workspace string) (string, error) {
 	if real, err := filepath.EvalSymlinks(path); err == nil {
 		return real, nil
 	}
-	return path, nil
+	cur := path
+	var suffix []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return path, nil
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(suffix)+1)
+			parts = append(parts, real)
+			for i := len(suffix) - 1; i >= 0; i-- {
+				parts = append(parts, suffix[i])
+			}
+			return filepath.Join(parts...), nil
+		}
+	}
 }
 
 func existingWorkspace(workspace string) (string, error) {

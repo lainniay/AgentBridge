@@ -94,6 +94,19 @@ func IsBridgeControlPrompt(text string) bool {
 	return arg == "latest" || arg == "unlink"
 }
 
+// IsBridgeManageTool reports whether name identifies the AgentBridge
+// bridge_manage MCP tool (with or without a host namespace prefix).
+func IsBridgeManageTool(name string) bool {
+	name = strings.TrimSpace(name)
+	const suffix = "bridge_manage"
+	if name == suffix {
+		return true
+	}
+	return strings.HasSuffix(name, suffix) &&
+		len(name) > len(suffix) &&
+		strings.ContainsRune("._:/-", rune(name[len(name)-len(suffix)-1]))
+}
+
 // IsInternalAgentPath reports whether path points into Antigravity or Codex
 // internal session/artifact metadata rather than project workspace files.
 func IsInternalAgentPath(path string) bool {

@@ -356,6 +356,7 @@ type peekEntry struct {
 	Role         string    `json:"role"`
 	Content      string    `json:"content"`
 	FilesTouched []string  `json:"files_touched,omitempty"`
+	Aborted      bool      `json:"aborted,omitempty"`
 }
 
 func (s *Server) Peek(ctx context.Context, req mcp.PeekRequest) (any, error) {
@@ -477,6 +478,7 @@ func (s *Server) Peek(ctx context.Context, req mcp.PeekRequest) (any, error) {
 			Role:         e.Role,
 			Content:      e.Content,
 			FilesTouched: e.FilesTouched,
+			Aborted:      e.Aborted,
 		}
 	}
 	return map[string]any{

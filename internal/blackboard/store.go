@@ -33,6 +33,7 @@ type Entry struct {
 	Content       string    `json:"content"`
 	FilesTouched  []string  `json:"files_touched,omitempty"`
 	Handoff       *Handoff  `json:"handoff,omitempty"`
+	Aborted       bool      `json:"aborted,omitempty"`
 }
 
 type entryKey struct {
@@ -333,6 +334,12 @@ func render(entries []Entry) []byte {
 		fmt.Fprintf(&out, `<%s seq="%d"`, tag, entry.Seq)
 		if entry.Role == "user" {
 			fmt.Fprintf(&out, ` channel="%s"`, html.EscapeString(entry.Provider))
+		}
+		if !entry.TS.IsZero() {
+			fmt.Fprintf(&out, ` ts="%s"`, entry.TS.Format(time.RFC3339))
+		}
+		if entry.Aborted {
+			out.WriteString(` aborted="true"`)
 		}
 		if entry.Handoff != nil {
 			fmt.Fprintf(&out, ` handoff="%s" return_control="%t"`, html.EscapeString(entry.Handoff.Target), entry.Handoff.ReturnControl)

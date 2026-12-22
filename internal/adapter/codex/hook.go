@@ -2,7 +2,6 @@ package codex
 
 import (
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -27,19 +26,7 @@ func (input HookInput) MatchesWorkspace(workspace string) bool {
 	if input.CWD == "" || workspace == "" {
 		return true
 	}
-	if adapter.SameWorkspace(input.CWD, workspace) {
-		return true
-	}
-	cwd, err := filepath.EvalSymlinks(input.CWD)
-	if err != nil {
-		cwd = input.CWD
-	}
-	ws, err := filepath.EvalSymlinks(workspace)
-	if err != nil {
-		ws = workspace
-	}
-	rel, err := filepath.Rel(ws, cwd)
-	return err == nil && filepath.IsLocal(rel)
+	return adapter.PathWithinWorkspace(input.CWD, workspace)
 }
 
 func (a *Adapter) HookUser(input HookInput) blackboard.Entry {
@@ -68,8 +55,11 @@ func (a *Adapter) HookEntries(input HookInput, workspace string) ([]blackboard.E
 	hasUser := false
 	hasAssistant := false
 	if input.TranscriptPath != "" {
-		parsed, err := a.readTranscript(input.TranscriptPath, ws)
+		parsed, manageTurns, err := a.readTranscript(input.TranscriptPath, ws)
 		if err == nil {
+			if _, isManage := manageTurns[input.TurnID]; isManage {
+				return nil, nil
+			}
 			for _, next := range parsed {
 				if next.entry.NativeTurnID == input.TurnID {
 					turnEntries = append(turnEntries, next.entry)
@@ -117,14 +107,23 @@ func (a *Adapter) HookEntries(input HookInput, workspace string) ([]blackboard.E
 	return turnEntries, nil
 }
 
-func (a *Adapter) readTranscript(path, workspace string) ([]parsedEntry, error) {
+func (a *Adapter) readTranscript(path, workspace string) ([]parsedEntry, map[string]struct{}, error) {
 	p := newParser(path, workspace)
 	var out []parsedEntry
 	err := adapter.ReadJSONL(path, func(line []byte, offset int64) error {
 		out = append(out, p.line(line, offset, true)...)
 		return nil
 	})
-	return out, err
+	if len(p.manageTurns) > 0 {
+		filtered := out[:0]
+		for _, item := range out {
+			if _, drop := p.manageTurns[item.entry.NativeTurnID]; !drop {
+				filtered = append(filtered, item)
+			}
+		}
+		out = filtered
+	}
+	return out, p.manageTurns, err
 }
 
 // SyncTranscript performs a lightweight Pull-on-Read check. When transcriptPath
@@ -138,7 +137,7 @@ func (a *Adapter) SyncTranscript(sessionID, transcriptPath, workspace string, si
 			if curSize == prevSize && curMod == prevModNano {
 				return nil, transcriptPath, curSize, curMod, false, nil
 			}
-			parsed, parseErr := a.readTranscript(transcriptPath, workspace)
+			parsed, _, parseErr := a.readTranscript(transcriptPath, workspace)
 			if parseErr != nil {
 				return nil, transcriptPath, prevSize, prevModNano, false, parseErr
 			}
@@ -167,7 +166,7 @@ func (a *Adapter) SyncTranscript(sessionID, transcriptPath, workspace string, si
 		if ws == "" {
 			ws = file.session.Workspace
 		}
-		parsed, parseErr := a.readTranscript(file.path, ws)
+		parsed, _, parseErr := a.readTranscript(file.path, ws)
 		if parseErr != nil {
 			continue
 		}

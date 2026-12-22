@@ -2,6 +2,7 @@ package hub
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -349,5 +350,56 @@ func TestMultiInstanceSyncPrefixDetachNoticeAndPrune(t *testing.T) {
 	}
 	if rooms := h2.Rooms(""); len(rooms) != 0 {
 		t.Fatalf("expected all rooms detached, got %+v", rooms)
+	}
+}
+
+func TestReadIndexAndMaxCharsBudget(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "ab-home")
+	ws := t.TempDir()
+	h, err := Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	room, err := h.BindRoom(ws, []Binding{
+		{Provider: "antigravity", SessionID: "agy-1"},
+		{Provider: "codex", SessionID: "cdx-1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pAgy, pCdx := room.Participants[0], room.Participants[1]
+	for i, text := range []string{"1234567890", "abcdefghij", "ABCDEFGHIJKLMNOPQRST"} {
+		if err := h.IngestEntry(room.ID, pCdx.ID, blackboard.Entry{
+			Role: "assistant", NativeTurnID: fmt.Sprintf("t%d", i+1), Content: text,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// index mode returns all entries without advancing cursor.
+	idx, err := h.Read(room.ID, pAgy.ID, ReadOptions{Mode: "index"})
+	if err != nil || len(idx.Entries) != 3 || idx.Cursor != 0 || idx.HasMore {
+		t.Fatalf("index read = %+v, err=%v", idx, err)
+	}
+
+	// diff with MaxChars=20 returns first two entries (10+10), sets HasMore=true, advances cursor to 2.
+	page1, err := h.Read(room.ID, pAgy.ID, ReadOptions{Mode: "diff", MaxChars: 20})
+	if err != nil || len(page1.Entries) != 2 || page1.Cursor != 2 || !page1.HasMore {
+		t.Fatalf("diff page1 = %+v, err=%v", page1, err)
+	}
+	// Next diff with MaxChars=5 still delivers the 20-char third entry (never stalls).
+	page2, err := h.Read(room.ID, pAgy.ID, ReadOptions{Mode: "diff", MaxChars: 5})
+	if err != nil || len(page2.Entries) != 1 || page2.Entries[0].Seq != 3 || page2.Cursor != 3 || page2.HasMore {
+		t.Fatalf("diff page2 = %+v, err=%v", page2, err)
+	}
+
+	// full mode backward budget keeps latest fitting entries; forward budget keeps earliest fitting entries.
+	back, err := h.Read(room.ID, pAgy.ID, ReadOptions{Mode: "full", MaxChars: 25})
+	if err != nil || len(back.Entries) != 1 || back.Entries[0].Seq != 3 || !back.HasMore {
+		t.Fatalf("full backward budget = %+v, err=%v", back, err)
+	}
+	fwd, err := h.Read(room.ID, pAgy.ID, ReadOptions{Mode: "full", AfterSeq: 1, MaxChars: 15})
+	if err != nil || len(fwd.Entries) != 1 || fwd.Entries[0].Seq != 2 || !fwd.HasMore {
+		t.Fatalf("full forward budget = %+v, err=%v", fwd, err)
 	}
 }

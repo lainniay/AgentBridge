@@ -140,7 +140,7 @@ func (s summary) matchWorkspace(workspace string) (string, bool) {
 	}
 	for _, root := range roots {
 		if workspace == "" || adapter.SameWorkspace(root, workspace) {
-			return root, true
+			return adapter.CanonicalPath(root), true
 		}
 	}
 	return "", false
@@ -225,20 +225,24 @@ func (*Adapter) readTranscript(path, workspace string, limit int) ([]blackboard.
 	var current turn
 	skipControlTurn := false
 	entries := make([]blackboard.Entry, 0)
+	flush := func() {
+		if skipControlTurn || current.user.NativeTurnID == "" || current.isBridgeManageOnly() {
+			return
+		}
+		if strings.TrimSpace(current.user.Content) != "" {
+			entries = append(entries, current.user)
+		}
+		entries = appendFinal(entries, current.final(workspace))
+	}
 	err := adapter.ReadJSONL(path, func(line []byte, offset int64) error {
 		step, ok := decodeStep(line)
 		if !ok {
 			return nil
 		}
 		if step.user() {
-			if !skipControlTurn {
-				entries = appendFinal(entries, current.final(workspace))
-			}
+			flush()
 			current = newTurn(step, offset)
 			skipControlTurn = adapter.IsBridgeControlPrompt(current.user.Content)
-			if !skipControlTurn && strings.TrimSpace(current.user.Content) != "" {
-				entries = append(entries, current.user)
-			}
 		} else if !skipControlTurn {
 			current.accept(step)
 		}
@@ -247,9 +251,7 @@ func (*Adapter) readTranscript(path, workspace string, limit int) ([]blackboard.
 	if err != nil {
 		return nil, err
 	}
-	if !skipControlTurn {
-		entries = appendFinal(entries, current.final(workspace))
-	}
+	flush()
 	return adapter.LastTurns(entries, limit), nil
 }
 

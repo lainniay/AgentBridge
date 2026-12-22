@@ -292,6 +292,9 @@ func (a *Adapter) ListSessions(workspace string) ([]adapter.Session, error) {
 		for i := len(files) - 1; i >= 0; i-- {
 			session := files[i].session
 			if workspace == "" || adapter.SameWorkspace(session.Workspace, workspace) {
+				if session.Workspace != "" {
+					session.Workspace = adapter.CanonicalPath(session.Workspace)
+				}
 				result = append(result, session)
 				break
 			}
@@ -325,14 +328,11 @@ func (a *Adapter) ReadHistory(sessionID string, limit int) ([]blackboard.Entry, 
 	}
 	var parsed []parsedEntry
 	for _, file := range files {
-		parser := newParser(file.path, file.session.Workspace)
-		err = adapter.ReadJSONL(file.path, func(line []byte, offset int64) error {
-			parsed = append(parsed, parser.line(line, offset, true)...)
-			return nil
-		})
-		if err != nil {
-			return nil, err
+		fileParsed, _, readErr := a.readTranscript(file.path, file.session.Workspace)
+		if readErr != nil {
+			return nil, readErr
 		}
+		parsed = append(parsed, fileParsed...)
 	}
 	if len(files) > 1 {
 		orderByPublication(parsed)

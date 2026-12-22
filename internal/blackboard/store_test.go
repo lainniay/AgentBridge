@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestConcurrentAppendAndDeduplication(t *testing.T) {
@@ -94,9 +95,11 @@ func TestRenderingRollbackAndRecovery(t *testing.T) {
 		t.Fatalf("path = %q, want %q", got, want)
 	}
 
+	ts1 := time.Date(2026, 12, 10, 7, 19, 0, 0, time.UTC)
+	ts2 := time.Date(2026, 12, 10, 7, 19, 5, 0, time.UTC)
 	entries := []Entry{
-		{ParticipantID: "p1", Provider: "one", Role: "user", NativeTurnID: "turn", Content: "first\nline"},
-		{ParticipantID: "p1", Provider: "one", Role: "assistant", NativeTurnID: "turn", Content: "result", FilesTouched: []string{"a&b.go", "helper.go"}, Handoff: &Handoff{Target: "two", Mode: "execute", ReturnControl: true}},
+		{ParticipantID: "p1", Provider: "one", Role: "user", NativeTurnID: "turn", TS: ts1, Content: "first\nline"},
+		{ParticipantID: "p1", Provider: "one", Role: "assistant", NativeTurnID: "turn", TS: ts2, Content: "result", FilesTouched: []string{"a&b.go", "helper.go"}, Handoff: &Handoff{Target: "two", Mode: "execute", ReturnControl: true}, Aborted: true},
 	}
 	if err := board.AppendBatch(entries, nil); err != nil {
 		t.Fatal(err)
@@ -104,7 +107,7 @@ func TestRenderingRollbackAndRecovery(t *testing.T) {
 	if board.LatestSeq() != 2 {
 		t.Fatalf("LatestSeq = %d, want 2", board.LatestSeq())
 	}
-	expected := "<user seq=\"1\" channel=\"one\">\nfirst\nline\n</user>\n\n<one seq=\"2\" handoff=\"two\" return_control=\"true\" files_touched=\"a&amp;b.go,helper.go\">\nresult\n</one>\n"
+	expected := "<user seq=\"1\" channel=\"one\" ts=\"2026-12-10T07:19:00Z\">\nfirst\nline\n</user>\n\n<one seq=\"2\" ts=\"2026-12-10T07:19:05Z\" aborted=\"true\" handoff=\"two\" return_control=\"true\" files_touched=\"a&amp;b.go,helper.go\">\nresult\n</one>\n"
 	if got := string(readFile(t, board.Path())); got != expected {
 		t.Fatalf("view:\n%s", got)
 	}

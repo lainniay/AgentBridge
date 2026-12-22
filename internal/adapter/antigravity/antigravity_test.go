@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/lainniay/AgentBridge/internal/adapter"
 )
 
 func fixture(t *testing.T) []byte {
@@ -148,7 +150,7 @@ func TestListSessionsWithNativeWorkspaceIndex(t *testing.T) {
 	for _, s := range sessions {
 		switch s.ID {
 		case "here":
-			if s.Title != "Current" || s.Workspace != here {
+			if s.Title != "Current" || !adapter.SameWorkspace(s.Workspace, here) {
 				t.Fatalf("wrong workspace metadata: %+v", s)
 			}
 		case "unindexed":
@@ -448,5 +450,44 @@ func TestUserFacingArtifactAskQuestionSymlinkFilesAndControlSkip(t *testing.T) {
 	ctrlUser, err := a.HookUser(HookInput{ConversationID: "rich-conv", TranscriptPath: path, LastUserInput: "/codex latest"})
 	if err != nil || ctrlUser.NativeTurnID != "" {
 		t.Fatalf("control prompt should be skipped by HookUser: %+v, %v", ctrlUser, err)
+	}
+}
+
+func TestFilterBridgeManageHandshakeAndSymlinkWorkspace(t *testing.T) {
+	root := t.TempDir()
+	base := t.TempDir()
+	realWS := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(realWS, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linkWS := filepath.Join(base, "link")
+	if err := os.Symlink(realWS, linkWS); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if !(HookInput{CWD: filepath.Join(realWS, "nested")}).MatchesWorkspace(linkWS) {
+		t.Fatal("real subdir CWD should match symlinked workspace")
+	}
+
+	transcript := strings.Join([]string{
+		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-20T12:00:00Z","content":"1"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"2026-12-20T12:00:01Z","tool_calls":[{"name":"call_mcp_tool","args":{"ServerName":"agentbridge","ToolName":"bridge_manage","Arguments":{"action":"bind","target_session_id":"cdx-1"}}}]}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"2026-12-20T12:00:02Z","content":"已绑定 Codex 会话。"}`,
+	}, "\n") + "\n"
+	path := writeFixture(t, root, "bind-conv", []byte(transcript))
+	a := New(root)
+
+	hist, err := a.ReadHistory("bind-conv", 0)
+	if err != nil || len(hist) != 0 {
+		t.Fatalf("ReadHistory should filter pure bridge_manage turn, got %+v, err=%v", hist, err)
+	}
+	hookEntries, err := a.HookEntries(HookInput{
+		ConversationID:    "bind-conv",
+		TranscriptPath:    path,
+		LastUserInput:     "1",
+		TerminationReason: "NO_TOOL_CALL",
+		CWD:               realWS,
+	})
+	if err != nil || len(hookEntries) != 0 {
+		t.Fatalf("HookEntries should filter pure bridge_manage turn, got %+v, err=%v", hookEntries, err)
 	}
 }

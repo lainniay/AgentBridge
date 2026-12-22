@@ -29,6 +29,7 @@ type item struct {
 	Type    string          `json:"type"`
 	Phase   string          `json:"phase"`
 	Status  string          `json:"status"`
+	Tool    string          `json:"tool"`
 	Text    string          `json:"text"`
 	Content json.RawMessage `json:"content"`
 	Changes json.RawMessage `json:"changes"`
@@ -60,17 +61,19 @@ type parsedEntry struct {
 }
 
 type turn struct {
-	id           string
-	started      bool
-	userEmitted  bool
-	control      bool
-	finalEmitted bool
-	internal     bool
-	files        map[string]struct{}
-	plan         string
-	questions    []adapter.QuestionPrompt
-	final        parsedEntry
-	legacyFinal  parsedEntry
+	id              string
+	started         bool
+	userEmitted     bool
+	control         bool
+	bridgeManage    bool
+	finalEmitted    bool
+	internal        bool
+	files           map[string]struct{}
+	plan            string
+	questions       []adapter.QuestionPrompt
+	final           parsedEntry
+	legacyFinal     parsedEntry
+	lastCommentary  parsedEntry
 }
 
 type parser struct {
@@ -78,6 +81,7 @@ type parser struct {
 	workspace    string
 	turns        map[string]*turn
 	finished     map[string]struct{}
+	manageTurns  map[string]struct{}
 	fileID       string
 	lastRole     string
 	lastUserText string
@@ -86,10 +90,11 @@ type parser struct {
 func newParser(path, workspace string) *parser {
 	pathHash := sha256.Sum256([]byte(path))
 	return &parser{
-		workspace: workspace,
-		turns:     make(map[string]*turn),
-		finished:  make(map[string]struct{}),
-		fileID:    fmt.Sprintf("%x", pathHash[:8]),
+		workspace:   workspace,
+		turns:       make(map[string]*turn),
+		finished:    make(map[string]struct{}),
+		manageTurns: make(map[string]struct{}),
+		fileID:      fmt.Sprintf("%x", pathHash[:8]),
 	}
 }
 
@@ -150,10 +155,14 @@ func (p *parser) line(line []byte, offset int64, existing bool) []parsedEntry {
 			p.finish(id)
 			p.lastRole = ""
 			p.lastUserText = ""
+			return t.abort(p, ts, existing)
 		case "user_message":
 			return t.user(p, data.Message, ts, existing)
 		case "agent_message":
 			if data.Phase == "commentary" {
+				if strings.TrimSpace(data.Message) != "" {
+					t.lastCommentary = t.entry("assistant", data.Message, ts, existing)
+				}
 				break
 			}
 			if data.Phase == "final_answer" {
@@ -168,6 +177,15 @@ func (p *parser) line(line []byte, offset int64, existing bool) []parsedEntry {
 			case "AgentMessage", "agentMessage", "agent_message":
 				if data.Item.Phase == "final_answer" {
 					return t.recordFinal(p, messageText(data.Item.Content), ts, existing)
+				}
+				if data.Item.Phase == "commentary" {
+					if text := messageText(data.Item.Content); strings.TrimSpace(text) != "" {
+						t.lastCommentary = t.entry("assistant", text, ts, existing)
+					}
+				}
+			case "McpToolCall", "mcpToolCall", "mcp_tool_call":
+				if adapter.IsBridgeManageTool(data.Item.Tool) {
+					t.bridgeManage = true
 				}
 			case "FileChange", "fileChange", "file_change":
 				if data.Item.Status == "" || data.Item.Status == "completed" {
@@ -205,6 +223,11 @@ func (p *parser) line(line []byte, offset int64, existing bool) []parsedEntry {
 		case "assistant":
 			if data.Phase == "final_answer" {
 				return t.recordFinal(p, messageText(data.Content), ts, existing)
+			}
+			if data.Phase == "commentary" {
+				if text := messageText(data.Content); strings.TrimSpace(text) != "" {
+					t.lastCommentary = t.entry("assistant", text, ts, existing)
+				}
 			}
 		}
 	case "custom_tool_call", "function_call":
@@ -247,7 +270,8 @@ func trackEvent(kind string, data payload) bool {
 		case "message":
 			return data.Role == "user" || data.Role == "assistant"
 		case "custom_tool_call", "function_call":
-			return data.Name == "apply_patch" || data.Name == "request_user_input"
+			return data.Name == "apply_patch" || data.Name == "request_user_input" ||
+				adapter.IsBridgeManageTool(data.Name) || data.Name == "exec"
 		}
 	}
 	return false
@@ -332,8 +356,17 @@ func (t *turn) recordFinal(p *parser, content string, ts time.Time, existing boo
 	return t.complete(p, "", ts, existing)
 }
 
+func (t *turn) isBridgeManageOnly() bool {
+	return t.bridgeManage && len(t.files) == 0 && strings.TrimSpace(t.plan) == "" && len(t.questions) == 0
+}
+
 func (t *turn) complete(p *parser, lastAgent string, ts time.Time, existing bool) []parsedEntry {
 	if t.finalEmitted || t.internal || t.control {
+		return nil
+	}
+	if t.isBridgeManageOnly() {
+		p.manageTurns[t.id] = struct{}{}
+		t.finalEmitted = true
 		return nil
 	}
 	result := t.final
@@ -343,7 +376,29 @@ func (t *turn) complete(p *parser, lastAgent string, ts time.Time, existing bool
 	if strings.TrimSpace(result.entry.Content) == "" {
 		result = t.legacyFinal
 	}
+	return t.emitAssistant(p, result, ts, existing, false)
+}
 
+func (t *turn) abort(p *parser, ts time.Time, existing bool) []parsedEntry {
+	if t.finalEmitted || t.internal || t.control {
+		return nil
+	}
+	if t.isBridgeManageOnly() {
+		p.manageTurns[t.id] = struct{}{}
+		t.finalEmitted = true
+		return nil
+	}
+	result := t.final
+	if strings.TrimSpace(result.entry.Content) == "" {
+		result = t.legacyFinal
+	}
+	if strings.TrimSpace(result.entry.Content) == "" {
+		result = t.lastCommentary
+	}
+	return t.emitAssistant(p, result, ts, existing, true)
+}
+
+func (t *turn) emitAssistant(p *parser, result parsedEntry, ts time.Time, existing, aborted bool) []parsedEntry {
 	cleanedBody, inlinePlan := cleanAssistantText(result.entry.Content)
 	planBody := strings.TrimSpace(t.plan)
 	if planBody == "" {
@@ -383,6 +438,7 @@ func (t *turn) complete(p *parser, lastAgent string, ts time.Time, existing bool
 		result.published = ts
 	}
 	result.existing = result.existing && existing
+	result.entry.Aborted = aborted
 	if len(t.files) > 0 {
 		rawFiles := make([]string, 0, len(t.files))
 		for path := range t.files {
@@ -588,6 +644,16 @@ func (t *turn) addChanges(raw json.RawMessage) {
 }
 
 func (t *turn) addToolCall(data payload) {
+	if adapter.IsBridgeManageTool(data.Name) {
+		t.bridgeManage = true
+		return
+	}
+	if data.Name == "exec" {
+		if strings.Contains(string(data.Input), "bridge_manage") || strings.Contains(string(data.Arguments), "bridge_manage") {
+			t.bridgeManage = true
+		}
+		return
+	}
 	if data.Name == "request_user_input" {
 		t.addQuestionToolCall(data)
 		return
