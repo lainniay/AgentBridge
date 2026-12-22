@@ -260,3 +260,45 @@ func TestBridgeReadIndexAndMaxCharsViaHandleMessage(t *testing.T) {
 		t.Fatalf("unexpected budgeted diff result: %+v", sc)
 	}
 }
+
+type stubManagerPeeker struct{}
+
+func (stubManagerPeeker) Manage(context.Context, mcp.ManageRequest) (any, error) { return nil, nil }
+func (stubManagerPeeker) Peek(context.Context, mcp.PeekRequest) (any, error)     { return nil, nil }
+
+func TestToolAnnotations(t *testing.T) {
+	srv := mcp.Server{Manager: stubManagerPeeker{}}
+	raw, ok, _ := srv.HandleMessage(context.Background(), mcp.CallContext{}, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	if !ok {
+		t.Fatal("expected tools/list response")
+	}
+	var resp struct {
+		Result struct {
+			Tools []struct {
+				Name        string          `json:"name"`
+				Annotations map[string]bool `json:"annotations"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		t.Fatalf("unmarshal tools/list: %v", err)
+	}
+	wantReadOnly := map[string]bool{
+		"bridge_status": true,
+		"bridge_read":   true,
+		"bridge_manage": false,
+		"bridge_peek":   true,
+	}
+	if len(resp.Result.Tools) != len(wantReadOnly) {
+		t.Fatalf("got %d tools, want %d", len(resp.Result.Tools), len(wantReadOnly))
+	}
+	for _, tool := range resp.Result.Tools {
+		want, exists := wantReadOnly[tool.Name]
+		if !exists {
+			t.Fatalf("unexpected tool %q", tool.Name)
+		}
+		if tool.Annotations["readOnlyHint"] != want || tool.Annotations["destructiveHint"] || tool.Annotations["openWorldHint"] {
+			t.Fatalf("tool %q annotations = %+v", tool.Name, tool.Annotations)
+		}
+	}
+}

@@ -232,11 +232,20 @@ func (s Server) tools() []map[string]any {
 		// Hidden routing parameters may be added by the host after the tool call.
 		return map[string]any{"type": "object", "properties": properties}
 	}
+	readOnlyAnnotations := func(idempotent bool) map[string]any {
+		return map[string]any{
+			"readOnlyHint":    true,
+			"destructiveHint": false,
+			"idempotentHint":  idempotent,
+			"openWorldHint":   false,
+		}
+	}
 	result := []map[string]any{
 		{
 			"name":        "bridge_status",
 			"description": "Check room binding status, connected peers, and unread peer message counts.",
 			"inputSchema": schema(map[string]any{}),
+			"annotations": readOnlyAnnotations(true),
 		},
 		{
 			"name":        "bridge_read",
@@ -249,6 +258,7 @@ func (s Server) tools() []map[string]any {
 				"after_seq":  map[string]any{"type": "integer", "minimum": 1, "description": "In full/index mode, return entries with seq > after_seq"},
 				"before_seq": map[string]any{"type": "integer", "minimum": 1, "description": "In full/index mode, return entries with seq < before_seq"},
 			}),
+			"annotations": readOnlyAnnotations(false),
 		},
 	}
 	if s.Manager != nil {
@@ -266,6 +276,12 @@ func (s Server) tools() []map[string]any {
 			"name":        "bridge_manage",
 			"description": "Manage room bindings in the current workspace: list peers, bind this session to a peer, or unbind.",
 			"inputSchema": input,
+			"annotations": map[string]any{
+				"readOnlyHint":    false,
+				"destructiveHint": false,
+				"idempotentHint":  true,
+				"openWorldHint":   false,
+			},
 		})
 		if _, ok := s.Manager.(Peeker); ok {
 			result = append(result, map[string]any{
@@ -277,6 +293,7 @@ func (s Server) tools() []map[string]any {
 					"turns":      map[string]any{"type": "integer", "minimum": 1, "maximum": 20, "default": 3, "description": "Recent turns to read (default 3, max 20)"},
 					"workspace":  map[string]any{"type": "string", "description": "Optional workspace path override"},
 				}),
+				"annotations": readOnlyAnnotations(true),
 			})
 		}
 	}
